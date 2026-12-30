@@ -22,14 +22,33 @@ enum class PaperPattern {
 
 enum class ToolMode {
     Pen,
+    Marker,
     Eraser,
-    Lasso // Select strokes with a loop and drag them around without deleting
+    Lasso // Select strokes with a loop and drag/rotate/copy/duplicate them
 };
 
 enum class EraserMode {
     Stroke,  // Deletes the entire stroke when touched
     Partial, // Splits strokes at the eraser circle (removes only the touched part)
     Lasso    // Draw a loop around strokes to delete everything inside
+};
+
+enum class PenType {
+    Stylus = 0,      // Balanced everyday digital pen
+    Ballpoint = 1,   // Nearly uniform crisp ink (minimal pressure variation)
+    Fountain = 2,    // Expressive pressure-driven thick/thin + natural tapers
+    Highlighter = 3  // Translucent marker stroke
+};
+
+enum class MarkerShape {
+    Round = 0,
+    Chisel = 1,
+    Square = 2
+};
+
+enum class MarkerMode {
+    Free = 0,      // Freehand smooth curve
+    Vectorial = 1  // Straight vector line (with gentle horizontal/vertical snap)
 };
 
 // Actions any stylus barrel button (Lenovo, HP, Surface, Dell, Wacom, etc.) can trigger.
@@ -58,6 +77,16 @@ struct PenButtonBinding {
 struct PenPreset {
     QColor color;
     qreal widthMm = 0.65;
+    PenType penType = PenType::Stylus;
+    qreal pressureSensitivity = 0.50; // 0.0 (uniform) .. 1.0 (maximum dynamic range)
+    qreal stabilization = 0.35;       // 0.0 (raw input) .. 1.0 (strong smoothing)
+};
+
+struct MarkerPreset {
+    QColor color = QColor("#FACC15");
+    qreal widthMm = 4.5;
+    MarkerShape shape = MarkerShape::Chisel;
+    MarkerMode mode = MarkerMode::Free;
 };
 
 // One sampled point along a pen stroke.
@@ -74,9 +103,12 @@ struct StrokePoint {
 // A complete stroke (one pen-down -> move -> pen-up gesture).
 struct Stroke {
     std::vector<StrokePoint> points;
-    QRectF boundsMm;                  // Bounding box in mm (for fast culling & erasing)
-    QColor color = QColor("#1F2937"); // Captured from active pen color when drawn
-    qreal baseWidth = 0.65;           // Captured from active pen width (mm) when drawn
+    QRectF boundsMm;                           // Bounding box in mm (for fast culling & erasing)
+    QColor color = QColor("#1F2937");          // Captured from active pen/marker color when drawn
+    qreal baseWidth = 0.65;                    // Captured from active pen/marker width (mm) when drawn
+    PenType penType = PenType::Stylus;         // Captured from active pen type (Highlighter for Marker)
+    qreal pressureSensitivity = 0.50;          // Captured from active sensitivity when drawn
+    MarkerShape markerShape = MarkerShape::Chisel; // Tip cap shape for Marker/Highlighter strokes
 };
 
 // Lightweight Undo/Redo entry:

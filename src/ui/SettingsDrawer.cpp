@@ -130,6 +130,8 @@ SettingsDrawer::SettingsDrawer(Canvas* canvas, AppSettings* settings, QWidget* p
     paperModeBox->addItem("Custom…");
     paperModeBox->addItem("Infinite (↓ ← →)");
     paperModeBox->addItem("Infinite Canvas");
+    m_lastPaperIndex = static_cast<int>(m_canvas->paperMode());
+    paperModeBox->setCurrentIndex(m_lastPaperIndex);
     layout->addWidget(paperModeBox);
 
     connect(paperModeBox, &QComboBox::activated, this, [this, paperModeBox](int idx) {
@@ -160,6 +162,7 @@ SettingsDrawer::SettingsDrawer(Canvas* canvas, AppSettings* settings, QWidget* p
     patternBox->addItem("Grid");
     patternBox->addItem("Dotted");
     patternBox->addItem("Blank");
+    patternBox->setCurrentIndex(static_cast<int>(m_canvas->paperPattern()));
     layout->addWidget(patternBox);
 
     connect(patternBox, &QComboBox::activated, this, [this](int idx) {

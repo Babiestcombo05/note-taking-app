@@ -25,11 +25,21 @@ public:
     explicit Canvas(QWidget* parent = nullptr);
 
     PaperMode paperMode() const { return m_paperMode; }
+    PaperPattern paperPattern() const { return m_paperPattern; }
+    ToolMode toolMode() const { return m_toolMode; }
     qreal pageWidthMm() const { return m_pageWidthMm; }
     qreal pageHeightMm() const { return m_pageHeightMm; }
     QColor penColor() const { return m_penColor; }
     qreal penWidthMm() const { return m_penWidthMm; }
+    PenType penType() const { return m_penType; }
+    qreal pressureSensitivity() const { return m_pressureSensitivity; }
+    qreal stabilization() const { return m_stabilization; }
+    QColor markerColor() const { return m_markerColor; }
+    qreal markerWidthMm() const { return m_markerWidthMm; }
+    MarkerShape markerShape() const { return m_markerShape; }
+    MarkerMode markerMode() const { return m_markerMode; }
     qreal eraserRadiusMm() const { return m_eraserRadiusMm; }
+    bool hasClipboard() const { return !m_clipboardStrokes.empty(); }
     qreal zoom() const { return m_zoom; }
     bool isZoomLocked() const { return m_zoomLocked; }
     EraserMode eraserMode() const { return m_eraserMode; }
@@ -40,6 +50,17 @@ public slots:
     void setEraserRadiusMm(qreal radiusMm);
     void setPenColor(const QColor& color);
     void setPenWidthMm(qreal widthMm);
+    void setPenType(PenType type);
+    void setPressureSensitivity(qreal sensitivity);
+    void setStabilization(qreal stabilization);
+    void setMarkerColor(const QColor& color);
+    void setMarkerWidthMm(qreal widthMm);
+    void setMarkerShape(MarkerShape shape);
+    void setMarkerMode(MarkerMode mode);
+    void copySelection();
+    void duplicateSelection();
+    void pasteClipboard();
+    void deleteSelection();
     void setPaperMode(PaperMode mode);
     void setCustomPageSizeMm(qreal widthMm, qreal heightMm);
     void setPaperPattern(PaperPattern pattern);
@@ -59,6 +80,8 @@ signals:
     void penPopupRequested();
     void eraserPopupRequested();
     void penButtonDetected(int slot, int bindCode, const QString& label);
+    void selectionUiChanged(bool showBar, const QRect& selectionScreenRect,
+                            bool hasSelection, bool hasClipboard);
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -111,17 +134,30 @@ private:
     void beginSelectionDrag(const QPointF& worldPos);
     void continueSelectionDrag(const QPointF& worldPos);
     void endSelectionDrag();
+    void liftSelectionToDragging();
+    void finishSelectionTransform();
+    void beginSelectionRotate(const QPointF& worldPos);
+    void continueSelectionRotate(const QPointF& worldPos);
+    void endSelectionRotate();
+    QPointF rotationHandleScreenPos(const QPointF& origin, qreal ppm) const;
+    void notifySelectionUi(const QPointF& origin, qreal ppm);
     void clearSelection();
-    void deleteSelection();
     void recomputeSelectionBounds();
 
     // Paper & tool settings.
-    PaperMode m_paperMode = PaperMode::A4;
-    PaperPattern m_paperPattern = PaperPattern::Lined;
+    PaperMode m_paperMode = PaperMode::HalfInfinite;
+    PaperPattern m_paperPattern = PaperPattern::Grid;
     ToolMode m_toolMode = ToolMode::Pen;
     EraserMode m_eraserMode = EraserMode::Stroke;
     QColor m_penColor = QColor("#1F2937");
     qreal m_penWidthMm = 0.65;
+    PenType m_penType = PenType::Stylus;
+    qreal m_pressureSensitivity = 0.50;
+    qreal m_stabilization = 0.35;
+    QColor m_markerColor = QColor("#FACC15");
+    qreal m_markerWidthMm = 4.5;
+    MarkerShape m_markerShape = MarkerShape::Chisel;
+    MarkerMode m_markerMode = MarkerMode::Free;
     qreal m_eraserRadiusMm = 1.8;
 
     qreal m_pageWidthMm = 210.0;
@@ -130,23 +166,38 @@ private:
     // Camera state.
     qreal m_zoom = 1.0;
     bool m_zoomLocked = false;
-    QPointF m_panMm{0.0, 0.0};
+    QPointF m_panMm{0.0, -1e6}; // Clamped to halfInfiniteMinPanY() on first resize/show
 
     // Strokes & tool interaction state.
     std::vector<Stroke> m_strokes;
     Stroke m_activeStroke;
+    QPointF m_filteredStrokePos;
+    QPointF m_lastRawStrokePos;
+    qreal m_filteredPressure = 0.5;
     bool m_isDrawing = false;
     bool m_isErasing = false;
     QPointF m_eraserWorldPos;
     QPolygonF m_lassoWorldPoints;
 
-    // Lasso select & move state.
+    // Lasso select, move, rotate & clipboard state.
     bool m_isSelectingLasso = false;
     bool m_isDraggingSelection = false;
+    bool m_isRotatingSelection = false;
     QPointF m_lastDragWorldPos;
+    QPointF m_rotateCenterMm;
+    qreal m_rotateStartAngleRad = 0.0;
+    qreal m_rotateCurrentAngleDeg = 0.0;
+    std::vector<Stroke> m_rotateOriginalStrokes;
     std::vector<size_t> m_selectedIndices;
     std::vector<Stroke> m_draggingStrokes;
+    std::vector<Stroke> m_clipboardStrokes;
     QRectF m_selectionBoundsMm;
+    bool m_showPasteBarAtAnchor = false;
+    QPointF m_pasteAnchorWorldMm;
+    bool m_lastSelBarVisible = false;
+    QRect m_lastSelScreenRect;
+    bool m_lastSelHasSelection = false;
+    bool m_lastSelHasClipboard = false;
 
     // Middle-mouse pan state.
     bool m_isMiddlePanning = false;
@@ -187,9 +238,11 @@ private:
 
     int m_gestureMaxFingers = 0;
     QElapsedTimer m_gestureTimer;
-    QPointF m_gestureStartPos[3];
-    int m_gestureIds[3] = {-1, -1, -1};
+    QPointF m_gestureStartPos[4];
+    int m_gestureIds[4] = {-1, -1, -1, -1};
     qreal m_gestureMaxMovePx = 0.0;
+    bool m_gestureSawPalm = false;
+    QElapsedTimer m_lastTapActionTimer;
 
     QTimer m_inertiaTimer;
     QElapsedTimer m_inertiaClock;

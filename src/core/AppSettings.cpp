@@ -40,25 +40,62 @@ void AppSettings::setPenWidthMm(qreal widthMm) {
     m_settings.setValue("pen/widthMm", widthMm);
 }
 
+PenType AppSettings::penType() const {
+    return static_cast<PenType>(
+        std::clamp(m_settings.value("pen/type", 0).toInt(), 0, 3));
+}
+
+void AppSettings::setPenType(PenType type) {
+    m_settings.setValue("pen/type", static_cast<int>(type));
+}
+
+qreal AppSettings::pressureSensitivity() const {
+    return std::clamp(m_settings.value("pen/pressureSensitivity", 0.50).toDouble(), 0.0, 1.0);
+}
+
+void AppSettings::setPressureSensitivity(qreal sensitivity) {
+    m_settings.setValue("pen/pressureSensitivity", std::clamp(sensitivity, 0.0, 1.0));
+}
+
+qreal AppSettings::stabilization() const {
+    return std::clamp(m_settings.value("pen/stabilization", 0.35).toDouble(), 0.0, 1.0);
+}
+
+void AppSettings::setStabilization(qreal stabilization) {
+    m_settings.setValue("pen/stabilization", std::clamp(stabilization, 0.0, 1.0));
+}
+
 QList<PenPreset> AppSettings::penPresets() const {
     QList<PenPreset> list;
     const QStringList raw = m_settings.value("pen/presets").toStringList();
     for (const QString& entry : raw) {
         const QStringList parts = entry.split('|');
-        if (parts.size() == 2) {
+        if (parts.size() >= 2) {
             const QColor c(parts[0]);
             bool ok = false;
             const qreal w = parts[1].toDouble(&ok);
             if (c.isValid() && ok) {
-                list.append(PenPreset{c, std::clamp(w, 0.15, 4.00)});
+                PenPreset preset;
+                preset.color = c;
+                preset.widthMm = std::clamp(w, 0.15, 4.00);
+                if (parts.size() >= 3) {
+                    preset.penType = static_cast<PenType>(std::clamp(parts[2].toInt(), 0, 3));
+                }
+                if (parts.size() >= 4) {
+                    preset.pressureSensitivity = std::clamp(parts[3].toDouble(), 0.0, 1.0);
+                }
+                if (parts.size() >= 5) {
+                    preset.stabilization = std::clamp(parts[4].toDouble(), 0.0, 1.0);
+                }
+                list.append(preset);
             }
         }
     }
     if (list.isEmpty()) {
         list = {
-            {QColor("#1F2937"), 0.45},
-            {QColor("#2563EB"), 0.70},
-            {QColor("#DC2626"), 1.30},
+            {QColor("#1F2937"), 0.45, PenType::Stylus, 0.50, 0.35},
+            {QColor("#2563EB"), 0.70, PenType::Fountain, 0.70, 0.40},
+            {QColor("#DC2626"), 1.30, PenType::Ballpoint, 0.25, 0.30},
         };
     }
     return list;
@@ -67,9 +104,92 @@ QList<PenPreset> AppSettings::penPresets() const {
 void AppSettings::setPenPresets(const QList<PenPreset>& presets) {
     QStringList raw;
     for (const auto& p : presets) {
-        raw.append(QString("%1|%2").arg(p.color.name()).arg(p.widthMm, 0, 'f', 2));
+        raw.append(QString("%1|%2|%3|%4|%5")
+                       .arg(p.color.name())
+                       .arg(p.widthMm, 0, 'f', 2)
+                       .arg(static_cast<int>(p.penType))
+                       .arg(p.pressureSensitivity, 0, 'f', 2)
+                       .arg(p.stabilization, 0, 'f', 2));
     }
     m_settings.setValue("pen/presets", raw);
+}
+
+QColor AppSettings::markerColor() const {
+    const QColor c(m_settings.value("marker/color", "#FACC15").toString());
+    return c.isValid() ? c : QColor("#FACC15");
+}
+
+void AppSettings::setMarkerColor(const QColor& color) {
+    m_settings.setValue("marker/color", color.name());
+}
+
+qreal AppSettings::markerWidthMm() const {
+    return std::clamp(m_settings.value("marker/widthMm", 4.5).toDouble(), 1.2, 12.0);
+}
+
+void AppSettings::setMarkerWidthMm(qreal widthMm) {
+    m_settings.setValue("marker/widthMm", std::clamp(widthMm, 1.2, 12.0));
+}
+
+MarkerShape AppSettings::markerShape() const {
+    return static_cast<MarkerShape>(
+        std::clamp(m_settings.value("marker/shape", 1).toInt(), 0, 2));
+}
+
+void AppSettings::setMarkerShape(MarkerShape shape) {
+    m_settings.setValue("marker/shape", static_cast<int>(shape));
+}
+
+MarkerMode AppSettings::markerMode() const {
+    return static_cast<MarkerMode>(
+        std::clamp(m_settings.value("marker/mode", 0).toInt(), 0, 1));
+}
+
+void AppSettings::setMarkerMode(MarkerMode mode) {
+    m_settings.setValue("marker/mode", static_cast<int>(mode));
+}
+
+QList<MarkerPreset> AppSettings::markerPresets() const {
+    QList<MarkerPreset> list;
+    const QStringList raw = m_settings.value("marker/presets").toStringList();
+    for (const QString& entry : raw) {
+        const QStringList parts = entry.split('|');
+        if (parts.size() >= 2) {
+            const QColor c(parts[0]);
+            bool ok = false;
+            const qreal w = parts[1].toDouble(&ok);
+            if (c.isValid() && ok) {
+                MarkerPreset preset;
+                preset.color = c;
+                preset.widthMm = std::clamp(w, 1.2, 12.0);
+                if (parts.size() >= 3) {
+                    preset.shape = static_cast<MarkerShape>(std::clamp(parts[2].toInt(), 0, 2));
+                }
+                if (parts.size() >= 4) {
+                    preset.mode = static_cast<MarkerMode>(std::clamp(parts[3].toInt(), 0, 1));
+                }
+                list.append(preset);
+            }
+        }
+    }
+    if (list.isEmpty()) {
+        list = {
+            {QColor("#FACC15"), 4.5, MarkerShape::Chisel, MarkerMode::Vectorial},
+        };
+    }
+    return list;
+}
+
+void AppSettings::setMarkerPresets(const QList<MarkerPreset>& presets) {
+    QStringList raw;
+    for (const auto& p : presets) {
+        raw.append(QString("%1|%2|%3|%4")
+                       .arg(p.color.name())
+                       .arg(p.widthMm, 0, 'f', 1)
+                       .arg(static_cast<int>(p.shape))
+                       .arg(static_cast<int>(p.mode)));
+    }
+    m_settings.setValue("marker/presets", raw);
 }
 
 EraserMode AppSettings::eraserMode() const {

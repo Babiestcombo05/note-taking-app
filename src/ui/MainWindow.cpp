@@ -42,6 +42,7 @@ MainWindow::MainWindow(QWidget* parent)
 
     m_currentEdge = m_settings.barEdge();
     m_penPresets = m_settings.penPresets();
+    m_markerPresets = m_settings.markerPresets();
 
     // Sibling container so overlay controls & pen badges are never children of Canvas
     // (guarantees every button is 100% clickable by stylus with zero stray dots!).
@@ -53,11 +54,19 @@ MainWindow::MainWindow(QWidget* parent)
     m_canvas->setZoomLocked(m_settings.zoomLocked());
     m_canvas->setPenColor(m_settings.penColor());
     m_canvas->setPenWidthMm(m_settings.penWidthMm());
+    m_canvas->setPenType(m_settings.penType());
+    m_canvas->setPressureSensitivity(m_settings.pressureSensitivity());
+    m_canvas->setStabilization(m_settings.stabilization());
+    m_canvas->setMarkerColor(m_settings.markerColor());
+    m_canvas->setMarkerWidthMm(m_settings.markerWidthMm());
+    m_canvas->setMarkerShape(m_settings.markerShape());
+    m_canvas->setMarkerMode(m_settings.markerMode());
     m_canvas->setEraserRadiusMm(m_settings.eraserRadiusMm());
     m_canvas->setEraserMode(m_settings.eraserMode());
     m_canvas->setGeometry(m_workspace->rect());
 
     buildFloatingPill();
+    buildSelectionBar();
     buildCornerButtons();
     buildPenStrip();
 
@@ -88,12 +97,14 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_canvas, &Canvas::toolModeChanged, this, [this](ToolMode mode) {
         switch (mode) {
         case ToolMode::Pen:    m_penBtn->setChecked(true); break;
+        case ToolMode::Marker: m_markerBtn->setChecked(true); break;
         case ToolMode::Eraser: m_eraserBtn->setChecked(true); break;
         case ToolMode::Lasso:  m_lassoBtn->setChecked(true); break;
         }
     });
     connect(m_canvas, &Canvas::penPopupRequested, this, &MainWindow::openPenPopup);
     connect(m_canvas, &Canvas::eraserPopupRequested, this, &MainWindow::openEraserPopup);
+    connect(m_canvas, &Canvas::selectionUiChanged, this, &MainWindow::updateSelectionBar);
 
     auto* toggleFs = new QShortcut(QKeySequence(Qt::Key_F11), this);
     connect(toggleFs, &QShortcut::activated, this, [this]() {
@@ -129,31 +140,41 @@ void MainWindow::buildFloatingPill() {
         "QFrame#pillBar {"
         "  background-color: #FFFFFF;"
         "  border: 1px solid #CBD5E1;"
-        "  border-radius: 22px;"
+        "  border-radius: 28px;"
         "}"
         "QPushButton {"
         "  background: transparent;"
-        "  color: #0F172A;"
-        "  border: 1px solid transparent;"
-        "  border-radius: 15px;"
-        "  padding: 6px 14px;"
-        "  font-size: 13px;"
-        "  font-weight: 500;"
+        "  border: 1.5px solid transparent;"
+        "  border-radius: 22px;"
+        "  padding: 0px;"
         "}"
         "QPushButton:hover { background: #F1F5F9; border-color: #E2E8F0; }"
-        "QPushButton:checked { background: #1E293B; color: #FFFFFF; border-color: #1E293B; }");
+        "QPushButton:checked { background: #EFF6FF; border-color: #93C5FD; }");
 
     m_pillLayout = new QBoxLayout(QBoxLayout::LeftToRight, m_pillBar);
     m_pillLayout->setSizeConstraint(QLayout::SetFixedSize);
-    m_pillLayout->setContentsMargins(8, 6, 8, 6);
-    m_pillLayout->setSpacing(4);
+    m_pillLayout->setContentsMargins(7, 6, 7, 6);
+    m_pillLayout->setSpacing(6);
 
-    m_penBtn = new QPushButton("Pen", m_pillBar);
-    m_eraserBtn = new QPushButton("Eraser", m_pillBar);
-    m_lassoBtn = new QPushButton("Lasso", m_pillBar);
-    m_lassoBtn->setToolTip("Draw a loop around strokes to select & move them (Delete removes selected)");
+    m_penBtn = new QPushButton(m_pillBar);
+    m_penBtn->setIcon(Icons::makePenToolIcon(m_canvas->penColor()));
+    m_penBtn->setToolTip("Pen (click for type, color, size & Advanced Options)");
 
-    for (auto* b : {m_penBtn, m_eraserBtn, m_lassoBtn}) {
+    m_markerBtn = new QPushButton(m_pillBar);
+    m_markerBtn->setIcon(Icons::makeMarkerToolIcon(m_canvas->markerColor()));
+    m_markerBtn->setToolTip("Marker (click for size, color, shape, Free & Vectorial mode)");
+
+    m_eraserBtn = new QPushButton(m_pillBar);
+    m_eraserBtn->setIcon(Icons::makeEraserToolIcon());
+    m_eraserBtn->setToolTip("Eraser (click for mode & size)");
+
+    m_lassoBtn = new QPushButton(m_pillBar);
+    m_lassoBtn->setIcon(Icons::makeLassoToolIcon());
+    m_lassoBtn->setToolTip("Lasso — select strokes to move, rotate, copy or duplicate");
+
+    for (auto* b : {m_penBtn, m_markerBtn, m_eraserBtn, m_lassoBtn}) {
+        b->setFixedSize(44, 44);
+        b->setIconSize(QSize(30, 30));
         b->setCheckable(true);
         b->setCursor(Qt::PointingHandCursor);
         b->setFocusPolicy(Qt::NoFocus);
@@ -163,18 +184,125 @@ void MainWindow::buildFloatingPill() {
     auto* toolGroup = new QButtonGroup(this);
     toolGroup->setExclusive(true);
     toolGroup->addButton(m_penBtn);
+    toolGroup->addButton(m_markerBtn);
     toolGroup->addButton(m_eraserBtn);
     toolGroup->addButton(m_lassoBtn);
 
     m_pillLayout->addWidget(m_penBtn);
+    m_pillLayout->addWidget(m_markerBtn);
     m_pillLayout->addWidget(m_eraserBtn);
     m_pillLayout->addWidget(m_lassoBtn);
 
-    connect(m_penBtn, &QPushButton::clicked, this, &MainWindow::openPenPopup);
-    connect(m_eraserBtn, &QPushButton::clicked, this, &MainWindow::openEraserPopup);
+    // Tap once to switch tool; tap again while already active to open its settings popup!
+    connect(m_penBtn, &QPushButton::clicked, this, [this]() {
+        if (m_canvas->toolMode() == ToolMode::Pen) {
+            openPenPopup();
+        } else {
+            m_canvas->setToolMode(ToolMode::Pen);
+        }
+    });
+    connect(m_markerBtn, &QPushButton::clicked, this, [this]() {
+        if (m_canvas->toolMode() == ToolMode::Marker) {
+            openMarkerPopup();
+        } else {
+            m_canvas->setToolMode(ToolMode::Marker);
+        }
+    });
+    connect(m_eraserBtn, &QPushButton::clicked, this, [this]() {
+        if (m_canvas->toolMode() == ToolMode::Eraser) {
+            openEraserPopup();
+        } else {
+            m_canvas->setToolMode(ToolMode::Eraser);
+        }
+    });
     connect(m_lassoBtn, &QPushButton::clicked, m_canvas, [this]() {
         m_canvas->setToolMode(ToolMode::Lasso);
     });
+}
+
+void MainWindow::buildSelectionBar() {
+    m_selectionBar = new QFrame(m_workspace);
+    m_selectionBar->setObjectName("selectionBar");
+    m_selectionBar->setStyleSheet(
+        "QFrame#selectionBar {"
+        "  background-color: #FFFFFF;"
+        "  border: 1px solid #CBD5E1;"
+        "  border-radius: 18px;"
+        "}"
+        "QPushButton {"
+        "  background: transparent;"
+        "  color: #0F172A;"
+        "  border: none;"
+        "  border-radius: 13px;"
+        "  padding: 5px 11px;"
+        "  font-size: 12px;"
+        "  font-weight: 600;"
+        "}"
+        "QPushButton:hover { background: #EFF6FF; color: #1D4ED8; }"
+        "QPushButton#deleteSelBtn { color: #DC2626; }"
+        "QPushButton#deleteSelBtn:hover { background: #FEF2F2; color: #B91C1C; }");
+
+    auto* row = new QHBoxLayout(m_selectionBar);
+    row->setSizeConstraint(QLayout::SetFixedSize);
+    row->setContentsMargins(6, 4, 6, 4);
+    row->setSpacing(2);
+
+    m_selCopyBtn = new QPushButton("Copy", m_selectionBar);
+    m_selDupBtn = new QPushButton("Duplicate", m_selectionBar);
+    m_selPasteBtn = new QPushButton("Paste", m_selectionBar);
+    m_selDelBtn = new QPushButton("Delete", m_selectionBar);
+    m_selDelBtn->setObjectName("deleteSelBtn");
+
+    for (auto* b : {m_selCopyBtn, m_selDupBtn, m_selPasteBtn, m_selDelBtn}) {
+        b->setCursor(Qt::PointingHandCursor);
+        b->setFocusPolicy(Qt::NoFocus);
+        row->addWidget(b);
+    }
+    m_selPasteBtn->hide();
+
+    connect(m_selCopyBtn, &QPushButton::clicked, m_canvas, &Canvas::copySelection);
+    connect(m_selDupBtn, &QPushButton::clicked, m_canvas, &Canvas::duplicateSelection);
+    connect(m_selPasteBtn, &QPushButton::clicked, m_canvas, &Canvas::pasteClipboard);
+    connect(m_selDelBtn, &QPushButton::clicked, m_canvas, &Canvas::deleteSelection);
+
+    m_selectionBar->hide();
+}
+
+void MainWindow::updateSelectionBar(bool showBar, const QRect& selectionScreenRect,
+                                    bool hasSelection, bool hasClipboard) {
+    if (!m_selectionBar) {
+        return;
+    }
+    if (!showBar) {
+        m_selectionBar->hide();
+        return;
+    }
+    m_selCopyBtn->setVisible(hasSelection);
+    m_selDupBtn->setVisible(hasSelection);
+    m_selDelBtn->setVisible(hasSelection);
+    m_selPasteBtn->setVisible(hasClipboard);
+    m_selectionBar->adjustSize();
+
+    const int bw = m_selectionBar->width();
+    const int bh = m_selectionBar->height();
+    const int cw = m_workspace->width();
+    const int ch = m_workspace->height();
+
+    int x = selectionScreenRect.center().x() - bw / 2;
+    int y = hasSelection ? (selectionScreenRect.bottom() + 12)
+                         : (selectionScreenRect.top() - bh - 12);
+    if (hasSelection && y + bh > ch - 60) {
+        // Place cleanly above the rotation handle if near the bottom edge.
+        y = selectionScreenRect.top() - bh - 48;
+    } else if (!hasSelection && y < kEdgeMargin) {
+        y = selectionScreenRect.bottom() + 12;
+    }
+    x = std::clamp(x, kEdgeMargin, std::max(kEdgeMargin, cw - bw - kEdgeMargin));
+    y = std::clamp(y, kEdgeMargin, std::max(kEdgeMargin, ch - bh - kEdgeMargin));
+
+    m_selectionBar->move(x, y);
+    m_selectionBar->show();
+    m_selectionBar->raise();
 }
 
 void MainWindow::buildCornerButtons() {
@@ -246,10 +374,16 @@ void MainWindow::refreshBadgeIcons() {
         m_badgeButtons[i]->setIcon(
             Icons::makePenBadgeIcon(m_penPresets[i].color, m_penPresets[i].widthMm, i == m_activeChipIndex));
     }
+    for (int i = 0; i < m_markerBadgeButtons.size() && i < m_markerPresets.size(); ++i) {
+        m_markerBadgeButtons[i]->setIcon(
+            Icons::makeMarkerBadgeIcon(m_markerPresets[i].color, m_markerPresets[i].widthMm,
+                                       i == m_activeMarkerChipIndex));
+    }
 }
 
 void MainWindow::rebuildPenBadges() {
     m_badgeButtons.clear();
+    m_markerBadgeButtons.clear();
     while (QLayoutItem* item = m_penStripLayout->takeAt(0)) {
         if (QWidget* w = item->widget()) {
             w->hide();
@@ -266,20 +400,40 @@ void MainWindow::rebuildPenBadges() {
         badge->setIcon(Icons::makePenBadgeIcon(preset.color, preset.widthMm, i == m_activeChipIndex));
         badge->setCursor(Qt::PointingHandCursor);
         badge->setFocusPolicy(Qt::NoFocus);
-        badge->setToolTip(QString("Color %1 • %2 mm\n(Right-click to remove)")
+        auto penTypeName = [](PenType t) -> QString {
+            switch (t) {
+            case PenType::Ballpoint:   return "Ballpoint";
+            case PenType::Fountain:    return "Fountain";
+            case PenType::Highlighter: return "Highlighter";
+            case PenType::Stylus:
+            default:                   return "Stylus";
+            }
+        };
+        badge->setToolTip(QString("%1 • %2 mm (%3)\nPressure %4% • Stab %5%\n(Right-click to remove)")
+                              .arg(penTypeName(preset.penType))
+                              .arg(preset.widthMm, 0, 'f', 2)
                               .arg(preset.color.name())
-                              .arg(preset.widthMm, 0, 'f', 2));
+                              .arg(qRound(preset.pressureSensitivity * 100.0))
+                              .arg(qRound(preset.stabilization * 100.0)));
         badge->setStyleSheet("QPushButton { background: transparent; border: none; padding: 0px; }");
         badge->setContextMenuPolicy(Qt::CustomContextMenu);
 
         connect(badge, &QPushButton::clicked, this, [this, i, preset]() {
             m_activeChipIndex = i;
+            m_activeMarkerChipIndex = -1;
             m_canvas->setPenColor(preset.color);
             m_canvas->setPenWidthMm(preset.widthMm);
+            m_canvas->setPenType(preset.penType);
+            m_canvas->setPressureSensitivity(preset.pressureSensitivity);
+            m_canvas->setStabilization(preset.stabilization);
             m_canvas->setToolMode(ToolMode::Pen);
             m_penBtn->setChecked(true);
+            m_penBtn->setIcon(Icons::makePenToolIcon(preset.color));
             m_settings.setPenColor(preset.color);
             m_settings.setPenWidthMm(preset.widthMm);
+            m_settings.setPenType(preset.penType);
+            m_settings.setPressureSensitivity(preset.pressureSensitivity);
+            m_settings.setStabilization(preset.stabilization);
             refreshBadgeIcons();
         });
         connect(badge, &QPushButton::customContextMenuRequested, badge, [this, badge, i](const QPoint& pos) {
@@ -301,7 +455,73 @@ void MainWindow::rebuildPenBadges() {
         m_penStripLayout->addWidget(badge, 0, Qt::AlignHCenter);
     }
 
-    m_penStrip->setVisible(!m_penPresets.isEmpty());
+    // Subtle divider between saved Pens and saved Markers.
+    if (!m_penPresets.isEmpty() && !m_markerPresets.isEmpty()) {
+        auto* sep = new QFrame(m_penStrip);
+        sep->setFixedSize(26, 2);
+        sep->setStyleSheet("background: #CBD5E1; border-radius: 1px;");
+        m_penStripLayout->addWidget(sep, 0, Qt::AlignHCenter);
+    }
+
+    for (int i = 0; i < m_markerPresets.size(); ++i) {
+        const MarkerPreset preset = m_markerPresets[i];
+        auto* badge = new QPushButton(m_penStrip);
+        badge->setFixedSize(44, 44);
+        badge->setIconSize(QSize(42, 42));
+        badge->setIcon(Icons::makeMarkerBadgeIcon(preset.color, preset.widthMm, i == m_activeMarkerChipIndex));
+        badge->setCursor(Qt::PointingHandCursor);
+        badge->setFocusPolicy(Qt::NoFocus);
+        auto shapeName = [](MarkerShape s) -> QString {
+            switch (s) {
+            case MarkerShape::Round:  return "Round";
+            case MarkerShape::Square: return "Square";
+            case MarkerShape::Chisel:
+            default:                  return "Chisel";
+            }
+        };
+        badge->setToolTip(QString("Marker • %1 mm • %2 • %3\n(Right-click to remove)")
+                              .arg(preset.widthMm, 0, 'f', 1)
+                              .arg(shapeName(preset.shape))
+                              .arg(preset.mode == MarkerMode::Vectorial ? "Vectorial" : "Free"));
+        badge->setStyleSheet("QPushButton { background: transparent; border: none; padding: 0px; }");
+        badge->setContextMenuPolicy(Qt::CustomContextMenu);
+
+        connect(badge, &QPushButton::clicked, this, [this, i, preset]() {
+            m_activeMarkerChipIndex = i;
+            m_activeChipIndex = -1;
+            m_canvas->setMarkerColor(preset.color);
+            m_canvas->setMarkerWidthMm(preset.widthMm);
+            m_canvas->setMarkerShape(preset.shape);
+            m_canvas->setMarkerMode(preset.mode);
+            m_canvas->setToolMode(ToolMode::Marker);
+            m_markerBtn->setChecked(true);
+            m_markerBtn->setIcon(Icons::makeMarkerToolIcon(preset.color));
+            m_settings.setMarkerColor(preset.color);
+            m_settings.setMarkerWidthMm(preset.widthMm);
+            m_settings.setMarkerShape(preset.shape);
+            m_settings.setMarkerMode(preset.mode);
+            refreshBadgeIcons();
+        });
+        connect(badge, &QPushButton::customContextMenuRequested, badge, [this, badge, i](const QPoint& pos) {
+            QMenu menu(badge);
+            QAction* removeAct = menu.addAction("Remove Marker");
+            if (menu.exec(badge->mapToGlobal(pos)) == removeAct) {
+                m_markerPresets.removeAt(i);
+                if (m_activeMarkerChipIndex == i) {
+                    m_activeMarkerChipIndex = -1;
+                } else if (m_activeMarkerChipIndex > i) {
+                    --m_activeMarkerChipIndex;
+                }
+                m_settings.setMarkerPresets(m_markerPresets);
+                rebuildPenBadges();
+            }
+        });
+
+        m_markerBadgeButtons.append(badge);
+        m_penStripLayout->addWidget(badge, 0, Qt::AlignHCenter);
+    }
+
+    m_penStrip->setVisible(!m_penPresets.isEmpty() || !m_markerPresets.isEmpty());
     m_penStripLayout->activate();
     repositionOverlays();
 }
@@ -443,29 +663,94 @@ void MainWindow::openPenPopup() {
     m_canvas->setToolMode(ToolMode::Pen);
     m_penBtn->setChecked(true);
 
-    QColor color = m_canvas->penColor();
-    qreal widthMm = m_canvas->penWidthMm();
-    const auto res = ToolDialogs::showPenSettings(this, m_penBtn, m_currentEdge, color, widthMm);
+    ToolDialogs::PenSettingsState state;
+    state.color = m_canvas->penColor();
+    state.widthMm = m_canvas->penWidthMm();
+    state.penType = m_canvas->penType();
+    state.pressureSensitivity = m_canvas->pressureSensitivity();
+    state.stabilization = m_canvas->stabilization();
+
+    const auto res = ToolDialogs::showPenSettings(this, m_penBtn, m_currentEdge, state);
+
+    auto applyState = [&]() {
+        m_canvas->setPenColor(state.color);
+        m_canvas->setPenWidthMm(state.widthMm);
+        m_canvas->setPenType(state.penType);
+        m_canvas->setPressureSensitivity(state.pressureSensitivity);
+        m_canvas->setStabilization(state.stabilization);
+        m_penBtn->setIcon(Icons::makePenToolIcon(state.color));
+        m_settings.setPenColor(state.color);
+        m_settings.setPenWidthMm(state.widthMm);
+        m_settings.setPenType(state.penType);
+        m_settings.setPressureSensitivity(state.pressureSensitivity);
+        m_settings.setStabilization(state.stabilization);
+    };
 
     if (res == ToolDialogs::PenDialogResult::SavedPreset) {
-        m_penPresets.append(PenPreset{color, widthMm});
+        m_penPresets.append(PenPreset{
+            state.color, state.widthMm, state.penType,
+            state.pressureSensitivity, state.stabilization
+        });
         m_settings.setPenPresets(m_penPresets);
         m_activeChipIndex = m_penPresets.size() - 1;
-        m_canvas->setPenColor(color);
-        m_canvas->setPenWidthMm(widthMm);
-        m_settings.setPenColor(color);
-        m_settings.setPenWidthMm(widthMm);
+        applyState();
         rebuildPenBadges();
     } else if (res == ToolDialogs::PenDialogResult::Applied) {
-        m_canvas->setPenColor(color);
-        m_canvas->setPenWidthMm(widthMm);
-        m_settings.setPenColor(color);
-        m_settings.setPenWidthMm(widthMm);
+        applyState();
         m_activeChipIndex = -1;
         for (int i = 0; i < m_penPresets.size(); ++i) {
-            if (m_penPresets[i].color == color &&
-                std::abs(m_penPresets[i].widthMm - widthMm) < 0.02) {
+            if (m_penPresets[i].color == state.color &&
+                m_penPresets[i].penType == state.penType &&
+                std::abs(m_penPresets[i].widthMm - state.widthMm) < 0.02) {
                 m_activeChipIndex = i;
+                break;
+            }
+        }
+        refreshBadgeIcons();
+    }
+}
+
+void MainWindow::openMarkerPopup() {
+    m_canvas->setToolMode(ToolMode::Marker);
+    m_markerBtn->setChecked(true);
+
+    ToolDialogs::MarkerSettingsState state;
+    state.color = m_canvas->markerColor();
+    state.widthMm = m_canvas->markerWidthMm();
+    state.shape = m_canvas->markerShape();
+    state.mode = m_canvas->markerMode();
+
+    const auto res = ToolDialogs::showMarkerSettings(this, m_markerBtn, m_currentEdge, state);
+
+    auto applyState = [&]() {
+        m_canvas->setMarkerColor(state.color);
+        m_canvas->setMarkerWidthMm(state.widthMm);
+        m_canvas->setMarkerShape(state.shape);
+        m_canvas->setMarkerMode(state.mode);
+        m_markerBtn->setIcon(Icons::makeMarkerToolIcon(state.color));
+        m_settings.setMarkerColor(state.color);
+        m_settings.setMarkerWidthMm(state.widthMm);
+        m_settings.setMarkerShape(state.shape);
+        m_settings.setMarkerMode(state.mode);
+    };
+
+    if (res == ToolDialogs::PenDialogResult::SavedPreset) {
+        m_markerPresets.append(MarkerPreset{state.color, state.widthMm, state.shape, state.mode});
+        m_settings.setMarkerPresets(m_markerPresets);
+        m_activeMarkerChipIndex = m_markerPresets.size() - 1;
+        m_activeChipIndex = -1;
+        applyState();
+        rebuildPenBadges();
+    } else if (res == ToolDialogs::PenDialogResult::Applied) {
+        applyState();
+        m_activeMarkerChipIndex = -1;
+        m_activeChipIndex = -1;
+        for (int i = 0; i < m_markerPresets.size(); ++i) {
+            if (m_markerPresets[i].color == state.color &&
+                m_markerPresets[i].shape == state.shape &&
+                m_markerPresets[i].mode == state.mode &&
+                std::abs(m_markerPresets[i].widthMm - state.widthMm) < 0.05) {
+                m_activeMarkerChipIndex = i;
                 break;
             }
         }

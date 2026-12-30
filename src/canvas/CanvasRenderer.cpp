@@ -2,6 +2,7 @@
 
 #include <QLineF>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPen>
 #include <QPixmap>
 #include <QPolygonF>
@@ -270,52 +271,143 @@ void drawStroke(QPainter& painter, const Stroke& stroke,
         return;
     }
 
-    auto pressureWidthPx = [&](qreal pressure) -> qreal {
-        return std::max(0.6, stroke.baseWidth * ppm * (0.35 + 1.15 * pressure));
+    const qreal sens = std::clamp(stroke.pressureSensitivity, 0.0, 1.0);
+    const size_t n = pts.size();
+
+    // Compute per-point width (px) based on PenType + Pressure Sensitivity.
+    auto widthForPoint = [&](size_t idx, qreal pressure) -> qreal {
+        const qreal basePx = stroke.baseWidth * ppm;
+        switch (stroke.penType) {
+        case PenType::Highlighter:
+            return std::max(2.0, basePx);
+        case PenType::Ballpoint: {
+            // Crisp, nearly uniform ballpoint ink with subtle pressure response.
+            const qreal mult = 1.0 + (pressure - 0.5) * 0.45 * sens;
+            return std::max(0.55, basePx * std::clamp(mult, 0.72, 1.28));
+        }
+        case PenType::Fountain: {
+            // Expressive calligraphic thick/thin contrast + graceful entry/exit taper.
+            const qreal curvedP = std::pow(std::clamp(pressure, 0.0, 1.0), 1.15);
+            const qreal effSens = std::max(0.30, sens);
+            qreal mult = 1.0 + (curvedP - 0.45) * 2.1 * effSens;
+            if (n >= 4) {
+                const size_t edgeDist = std::min(idx, n - 1 - idx);
+                if (edgeDist == 0) mult *= 0.58;
+                else if (edgeDist == 1) mult *= 0.80;
+            }
+            return std::max(0.45, basePx * std::clamp(mult, 0.16, 2.25));
+        }
+        case PenType::Stylus:
+        default: {
+            const qreal mult = 1.0 + (pressure - 0.5) * 1.45 * sens;
+            return std::max(0.55, basePx * std::clamp(mult, 0.25, 1.85));
+        }
+        }
     };
 
-    QPointF prevScreen = origin + pts[0].pos * ppm;
+    const bool isHighlighter = (stroke.penType == PenType::Highlighter);
+    QColor inkColor = stroke.color;
+    if (isHighlighter) {
+        inkColor.setAlpha(92);
+    }
 
-    if (pts.size() == 1) {
-        const qreal r = pressureWidthPx(pts[0].pressure) / 2.0;
+    const QPointF p0 = origin + pts[0].pos * ppm;
+    if (n == 1) {
+        const qreal r = widthForPoint(0, pts[0].pressure) * 0.5;
         painter.setPen(Qt::NoPen);
-        painter.setBrush(stroke.color);
-        painter.drawEllipse(prevScreen, r, r);
+        painter.setBrush(inkColor);
+        if (isHighlighter && stroke.markerShape == MarkerShape::Square) {
+            painter.drawRect(QRectF(p0.x() - r, p0.y() - r, r * 2.0, r * 2.0));
+        } else if (isHighlighter && stroke.markerShape == MarkerShape::Chisel) {
+            painter.drawRect(QRectF(p0.x() - r, p0.y() - r * 0.55, r * 2.0, r * 1.1));
+        } else {
+            painter.drawEllipse(p0, r, r);
+        }
         return;
     }
 
+    // Fast single-path smooth quadratic curve for uniform-width pens (Marker / 0% sensitivity).
+    const bool uniformWidth = isHighlighter || (sens < 0.02 && stroke.penType != PenType::Fountain);
+    if (uniformWidth) {
+        QPainterPath path(p0);
+        if (n == 2) {
+            path.lineTo(origin + pts[1].pos * ppm);
+        } else {
+            QPointF prev = p0;
+            for (size_t i = 1; i < n - 1; ++i) {
+                const QPointF curr = origin + pts[i].pos * ppm;
+                const QPointF next = origin + pts[i + 1].pos * ppm;
+                const QPointF mid = 0.5 * (curr + next);
+                if (i == 1) {
+                    path.lineTo(0.5 * (prev + curr));
+                }
+                path.quadTo(curr, mid);
+                prev = curr;
+            }
+            path.lineTo(origin + pts[n - 1].pos * ppm);
+        }
+        Qt::PenCapStyle cap = Qt::RoundCap;
+        Qt::PenJoinStyle join = Qt::RoundJoin;
+        if (isHighlighter) {
+            switch (stroke.markerShape) {
+            case MarkerShape::Round:  cap = Qt::RoundCap;  join = Qt::RoundJoin;  break;
+            case MarkerShape::Square: cap = Qt::SquareCap; join = Qt::MiterJoin;  break;
+            case MarkerShape::Chisel:
+            default:                  cap = Qt::FlatCap;   join = Qt::BevelJoin;  break;
+            }
+        }
+        QPen pen(inkColor, widthForPoint(0, 0.5), Qt::SolidLine, cap, join);
+        painter.setBrush(Qt::NoBrush);
+        painter.setPen(pen);
+        painter.drawPath(path);
+        return;
+    }
+
+    // Smooth variable-width quadratic midpoint Bezier rendering with width-run batching.
     painter.setBrush(Qt::NoBrush);
-    QPen pen(stroke.color, 1.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    QPen pen(inkColor, 1.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
     qreal currentWidth = -1.0;
 
-    QPolygonF run;
-    run.reserve(static_cast<int>(pts.size()));
-    run.append(prevScreen);
+    QPointF prevPt = p0;
+    QPointF prevMid = p0;
+    QPainterPath runPath(p0);
+    bool runHasSegments = false;
 
-    for (size_t i = 1; i < pts.size(); ++i) {
-        const QPointF currScreen = origin + pts[i].pos * ppm;
-        const qreal segWidth = pressureWidthPx(0.5 * (pts[i - 1].pressure + pts[i].pressure));
+    auto flushRun = [&](qreal nextWidth, const QPointF& restartAt) {
+        if (runHasSegments) {
+            painter.drawPath(runPath);
+        }
+        runPath = QPainterPath(restartAt);
+        runHasSegments = false;
+        currentWidth = nextWidth;
+        pen.setWidthF(currentWidth);
+        painter.setPen(pen);
+    };
+
+    for (size_t i = 1; i < n; ++i) {
+        const QPointF currPt = origin + pts[i].pos * ppm;
+        const QPointF midPt = (i + 1 < n) ? (0.5 * (prevPt + currPt)) : currPt;
+        const qreal segWidth = widthForPoint(i, 0.5 * (pts[i - 1].pressure + pts[i].pressure));
 
         if (currentWidth < 0.0) {
             currentWidth = segWidth;
             pen.setWidthF(currentWidth);
             painter.setPen(pen);
-            run.append(currScreen);
-        } else if (std::abs(segWidth - currentWidth) <= 0.15) {
-            run.append(currScreen);
-        } else {
-            painter.drawPolyline(run);
-            run.clear();
-            run.append(prevScreen);
-            run.append(currScreen);
-            currentWidth = segWidth;
-            pen.setWidthF(currentWidth);
-            painter.setPen(pen);
+        } else if (std::abs(segWidth - currentWidth) > 0.14) {
+            flushRun(segWidth, prevMid);
         }
-        prevScreen = currScreen;
+
+        if (i == 1) {
+            runPath.lineTo(midPt);
+        } else {
+            runPath.quadTo(prevPt, midPt);
+        }
+        runHasSegments = true;
+        prevPt = currPt;
+        prevMid = midPt;
     }
-    if (run.size() >= 2) {
-        painter.drawPolyline(run);
+    if (runHasSegments) {
+        painter.drawPath(runPath);
     }
 }
 

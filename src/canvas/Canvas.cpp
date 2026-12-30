@@ -25,8 +25,11 @@ constexpr qreal kMaxFingerDiameterPx = 38.0;
 constexpr qreal kMaxCacheDimPx = 4800.0;
 constexpr qreal kCacheOverscanFraction = 0.35;
 constexpr size_t kMaxUndoSteps = 40;
-constexpr qint64 kTapMaxDurationMs = 280;
-constexpr qreal kTapMaxMovePx = 18.0;
+constexpr qint64 kTap2MaxDurationMs = 360;
+constexpr qreal kTap2MaxMovePx = 32.0;
+constexpr qint64 kTap3MaxDurationMs = 520;
+constexpr qreal kTap3MaxMovePx = 56.0;
+constexpr qint64 kTapDebounceMs = 180;
 
 constexpr qreal kMinFlickSpeedPxPerSec = 90.0;
 constexpr qreal kStopSpeedPxPerSec = 18.0;
@@ -106,7 +109,11 @@ void Canvas::setToolMode(ToolMode mode) {
     if (m_isDraggingSelection) {
         endSelectionDrag();
     }
+    if (m_isRotatingSelection) {
+        endSelectionRotate();
+    }
     m_toolMode = mode;
+    m_showPasteBarAtAnchor = false;
     if (mode != ToolMode::Eraser && m_isErasing) {
         m_isErasing = false;
         m_lassoWorldPoints.clear();
@@ -141,6 +148,36 @@ void Canvas::setPenColor(const QColor& color) {
 
 void Canvas::setPenWidthMm(qreal widthMm) {
     m_penWidthMm = std::clamp(widthMm, 0.15, 6.0);
+}
+
+void Canvas::setPenType(PenType type) {
+    m_penType = type;
+}
+
+void Canvas::setPressureSensitivity(qreal sensitivity) {
+    m_pressureSensitivity = std::clamp(sensitivity, 0.0, 1.0);
+}
+
+void Canvas::setStabilization(qreal stabilization) {
+    m_stabilization = std::clamp(stabilization, 0.0, 1.0);
+}
+
+void Canvas::setMarkerColor(const QColor& color) {
+    if (color.isValid()) {
+        m_markerColor = color;
+    }
+}
+
+void Canvas::setMarkerWidthMm(qreal widthMm) {
+    m_markerWidthMm = std::clamp(widthMm, 1.2, 12.0);
+}
+
+void Canvas::setMarkerShape(MarkerShape shape) {
+    m_markerShape = shape;
+}
+
+void Canvas::setMarkerMode(MarkerMode mode) {
+    m_markerMode = mode;
 }
 
 void Canvas::setPaperMode(PaperMode mode) {
@@ -526,8 +563,17 @@ void Canvas::rebuildInkCache(const QPointF& origin, qreal ppm) {
     CanvasRenderer::applyClipForPaperMode(painter, m_paperMode, cacheOrigin, ppm,
                                           m_pageWidthMm, m_pageHeightMm);
 
+    // Two-pass layering: ALL Markers strictly on the bottom layer, ALL Pen ink crisp on top!
     for (const Stroke& stroke : m_strokes) {
-        if (!cacheWorld.intersects(StrokeMath::paddedBoundsMm(stroke))) {
+        if (stroke.penType != PenType::Highlighter ||
+            !cacheWorld.intersects(StrokeMath::paddedBoundsMm(stroke))) {
+            continue;
+        }
+        CanvasRenderer::drawStroke(painter, stroke, cacheOrigin, ppm);
+    }
+    for (const Stroke& stroke : m_strokes) {
+        if (stroke.penType == PenType::Highlighter ||
+            !cacheWorld.intersects(StrokeMath::paddedBoundsMm(stroke))) {
             continue;
         }
         CanvasRenderer::drawStroke(painter, stroke, cacheOrigin, ppm);
@@ -552,6 +598,11 @@ void Canvas::stampStrokeToCache(const Stroke& stroke) {
     painter.setRenderHint(QPainter::Antialiasing, true);
     CanvasRenderer::applyClipForPaperMode(painter, m_paperMode, cacheOrigin, m_inkCachePpm,
                                           m_pageWidthMm, m_pageHeightMm);
+    // Markers paint BEHIND existing opaque pen ink via DestinationOver -> 100% O(1),
+    // leaving pen saturation & opacity completely untouched!
+    if (stroke.penType == PenType::Highlighter) {
+        painter.setCompositionMode(QPainter::CompositionMode_DestinationOver);
+    }
     CanvasRenderer::drawStroke(painter, stroke, cacheOrigin, m_inkCachePpm);
     m_inkCacheContentMm = m_inkCacheContentMm.isEmpty()
                               ? bounds.intersected(m_inkCacheWorldMm)
@@ -580,8 +631,17 @@ void Canvas::eraseRegionFromCache(const QRectF& erasedWorldMm) {
     painter.fillRect(clipPx, Qt::transparent);
     painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
 
+    // Two-pass redraw: Markers underneath, Pen ink on top.
     for (const Stroke& stroke : m_strokes) {
-        if (!erasedWorldMm.intersects(StrokeMath::paddedBoundsMm(stroke))) {
+        if (stroke.penType != PenType::Highlighter ||
+            !erasedWorldMm.intersects(StrokeMath::paddedBoundsMm(stroke))) {
+            continue;
+        }
+        CanvasRenderer::drawStroke(painter, stroke, cacheOrigin, m_inkCachePpm);
+    }
+    for (const Stroke& stroke : m_strokes) {
+        if (stroke.penType == PenType::Highlighter ||
+            !erasedWorldMm.intersects(StrokeMath::paddedBoundsMm(stroke))) {
             continue;
         }
         CanvasRenderer::drawStroke(painter, stroke, cacheOrigin, m_inkCachePpm);
@@ -620,6 +680,15 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
     } else if (m_inkCacheDirty && m_strokes.empty()) {
         resetInkCache();
         m_inkCacheDirty = false;
+    }
+
+    // Live active Marker draws UNDERNEATH m_inkCache so pen ink stays 100% vivid even while highlighting!
+    if (m_isDrawing && m_activeStroke.penType == PenType::Highlighter) {
+        painter.save();
+        CanvasRenderer::applyClipForPaperMode(painter, m_paperMode, origin, ppm,
+                                              m_pageWidthMm, m_pageHeightMm);
+        CanvasRenderer::drawStroke(painter, m_activeStroke, origin, ppm);
+        painter.restore();
     }
 
     if (!m_strokes.empty() && !m_inkCache.isNull() && !m_inkCacheContentMm.isEmpty()) {
@@ -669,7 +738,7 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
         }
     }
 
-    if (m_isDrawing) {
+    if (m_isDrawing && m_activeStroke.penType != PenType::Highlighter) {
         painter.save();
         CanvasRenderer::applyClipForPaperMode(painter, m_paperMode, origin, ppm,
                                               m_pageWidthMm, m_pageHeightMm);
@@ -682,7 +751,14 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
         CanvasRenderer::applyClipForPaperMode(painter, m_paperMode, origin, ppm,
                                               m_pageWidthMm, m_pageHeightMm);
         for (const Stroke& stroke : m_draggingStrokes) {
-            CanvasRenderer::drawStroke(painter, stroke, origin, ppm);
+            if (stroke.penType == PenType::Highlighter) {
+                CanvasRenderer::drawStroke(painter, stroke, origin, ppm);
+            }
+        }
+        for (const Stroke& stroke : m_draggingStrokes) {
+            if (stroke.penType != PenType::Highlighter) {
+                CanvasRenderer::drawStroke(painter, stroke, origin, ppm);
+            }
         }
         painter.restore();
     }
@@ -702,17 +778,44 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
         const QRectF boxScreen(origin + m_selectionBoundsMm.topLeft() * ppm,
                                QSizeF(m_selectionBoundsMm.width() * ppm,
                                       m_selectionBoundsMm.height() * ppm));
+        const QRectF paddedBox = boxScreen.adjusted(-6.0, -6.0, 6.0, 6.0);
         painter.setPen(QPen(QColor("#2563EB"), 1.5, Qt::DashLine));
         painter.setBrush(QColor(37, 99, 235, 16));
-        painter.drawRoundedRect(boxScreen.adjusted(-6.0, -6.0, 6.0, 6.0), 6.0, 6.0);
+        painter.drawRoundedRect(paddedBox, 6.0, 6.0);
 
-        const QRectF tag(16.0, 16.0, 132.0, 26.0);
+        // Rotation handle above top-center of the selection box.
+        const QPointF handlePos = rotationHandleScreenPos(origin, ppm);
+        painter.setPen(QPen(QColor("#2563EB"), 1.5));
+        painter.drawLine(QPointF(paddedBox.center().x(), paddedBox.top()),
+                         QPointF(handlePos.x(), handlePos.y() + 11.0));
+        painter.setPen(QPen(QColor("#2563EB"), 1.8));
+        painter.setBrush(m_isRotatingSelection ? QColor("#2563EB") : QColor("#FFFFFF"));
+        painter.drawEllipse(handlePos, 11.0, 11.0);
+
+        // Crisp curved rotate arrow inside the handle.
+        const QColor arrowCol = m_isRotatingSelection ? Qt::white : QColor("#2563EB");
+        painter.setPen(QPen(arrowCol, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        painter.setBrush(Qt::NoBrush);
+        painter.drawArc(QRectF(handlePos.x() - 5.2, handlePos.y() - 5.2, 10.4, 10.4),
+                        40 * 16, 265 * 16);
+        painter.drawPolyline(QPolygonF{
+            handlePos + QPointF(2.2, -5.8),
+            handlePos + QPointF(4.6, -3.2),
+            handlePos + QPointF(1.2, -2.5),
+        });
+
+        const QString tagText =
+            m_isRotatingSelection
+                ? QString("ROTATE %1°").arg(qRound(m_rotateCurrentAngleDeg))
+                : QString("DRAG OR ROTATE");
+        const QRectF tag(16.0, 16.0, 138.0, 26.0);
         painter.setPen(Qt::NoPen);
         painter.setBrush(QColor(37, 99, 235, 210));
         painter.drawRoundedRect(tag, 13.0, 13.0);
         painter.setPen(Qt::white);
-        painter.drawText(tag, Qt::AlignCenter, "DRAG TO MOVE");
+        painter.drawText(tag, Qt::AlignCenter, tagText);
     }
+    notifySelectionUi(origin, ppm);
 
     if (m_isErasing) {
         if (m_eraserMode == EraserMode::Lasso) {
@@ -801,10 +904,29 @@ void Canvas::beginStroke(const QPointF& worldPos, qreal pressure) {
         m_isNavigating = false;
     }
 
+    const qreal clampedP = std::clamp(pressure, 0.0, 1.0);
+    m_filteredStrokePos = worldPos;
+    m_lastRawStrokePos = worldPos;
+    m_filteredPressure = clampedP;
+
     m_activeStroke = Stroke{};
-    m_activeStroke.color = m_penColor;
-    m_activeStroke.baseWidth = m_penWidthMm;
-    m_activeStroke.points.push_back(StrokePoint{worldPos, std::clamp(pressure, 0.0, 1.0)});
+    if (m_toolMode == ToolMode::Marker) {
+        m_activeStroke.color = m_markerColor;
+        m_activeStroke.baseWidth = m_markerWidthMm;
+        m_activeStroke.penType = PenType::Highlighter;
+        m_activeStroke.pressureSensitivity = 0.0;
+        m_activeStroke.markerShape = m_markerShape;
+        m_activeStroke.points.push_back(StrokePoint{worldPos, 0.5});
+        if (m_markerMode == MarkerMode::Vectorial) {
+            m_activeStroke.points.push_back(StrokePoint{worldPos, 0.5});
+        }
+    } else {
+        m_activeStroke.color = m_penColor;
+        m_activeStroke.baseWidth = m_penWidthMm;
+        m_activeStroke.penType = m_penType;
+        m_activeStroke.pressureSensitivity = m_pressureSensitivity;
+        m_activeStroke.points.push_back(StrokePoint{worldPos, clampedP});
+    }
     StrokeMath::expandBounds(m_activeStroke.boundsMm, worldPos, true);
     m_isDrawing = true;
     update();
@@ -814,20 +936,61 @@ void Canvas::continueStroke(const QPointF& worldPos, qreal pressure) {
     if (!m_isDrawing) {
         return;
     }
+
+    // Vectorial Marker: crisp straight line from start point to current tip
+    // (auto-snaps gently to horizontal or vertical within ~6 deg for clean text highlights).
+    if (m_toolMode == ToolMode::Marker && m_markerMode == MarkerMode::Vectorial &&
+        m_activeStroke.points.size() >= 2) {
+        const QPointF start = m_activeStroke.points.front().pos;
+        QPointF end = worldPos;
+        const qreal dx = end.x() - start.x();
+        const qreal dy = end.y() - start.y();
+        if (std::abs(dy) < std::abs(dx) * 0.11) {
+            end.setY(start.y());
+        } else if (std::abs(dx) < std::abs(dy) * 0.11) {
+            end.setX(start.x());
+        }
+        m_activeStroke.points[1].pos = end;
+        StrokeMath::recomputeBounds(m_activeStroke);
+        update();
+        return;
+    }
+
+    const qreal clampedP = std::clamp(pressure, 0.0, 1.0);
+    m_lastRawStrokePos = worldPos;
+
+    // Exponential Moving Average stabilization:
+    //   0.0 -> alpha = 1.00 (raw stylus input)
+    //   0.5 -> alpha = 0.61 (smooth handwriting, negligible lag)
+    //   1.0 -> alpha = 0.22 (strong calligraphy / diagram smoothing)
+    const qreal stab = (m_toolMode == ToolMode::Marker) ? 0.30 : m_stabilization;
+    const qreal posAlpha = 1.0 - 0.78 * stab;
+    m_filteredStrokePos = m_filteredStrokePos + (worldPos - m_filteredStrokePos) * posAlpha;
+    m_filteredPressure = m_filteredPressure + (clampedP - m_filteredPressure) * 0.45;
+
     if (!m_activeStroke.points.empty()) {
         const QPointF prev = m_activeStroke.points.back().pos;
-        if (std::hypot(worldPos.x() - prev.x(), worldPos.y() - prev.y()) < 0.08) {
+        if (std::hypot(m_filteredStrokePos.x() - prev.x(), m_filteredStrokePos.y() - prev.y()) < 0.08) {
             return;
         }
     }
-    m_activeStroke.points.push_back(StrokePoint{worldPos, std::clamp(pressure, 0.0, 1.0)});
-    StrokeMath::expandBounds(m_activeStroke.boundsMm, worldPos, false);
+    m_activeStroke.points.push_back(StrokePoint{m_filteredStrokePos, m_filteredPressure});
+    StrokeMath::expandBounds(m_activeStroke.boundsMm, m_filteredStrokePos, false);
     update();
 }
 
 void Canvas::endStroke() {
     if (!m_isDrawing) {
         return;
+    }
+    const bool isVectorMarker = (m_toolMode == ToolMode::Marker && m_markerMode == MarkerMode::Vectorial);
+    if (!isVectorMarker && m_activeStroke.points.size() >= 2 && m_stabilization > 0.01) {
+        const QPointF lastPos = m_activeStroke.points.back().pos;
+        const QPointF catchUp = lastPos + (m_lastRawStrokePos - lastPos) * 0.55;
+        if (std::hypot(catchUp.x() - lastPos.x(), catchUp.y() - lastPos.y()) >= 0.12) {
+            m_activeStroke.points.push_back(StrokePoint{catchUp, m_filteredPressure});
+            StrokeMath::expandBounds(m_activeStroke.boundsMm, catchUp, false);
+        }
     }
     if (!m_activeStroke.points.empty()) {
         pushAddStrokeUndo();
@@ -1029,6 +1192,7 @@ void Canvas::recomputeSelectionBounds() {
 void Canvas::clearSelection() {
     m_selectedIndices.clear();
     m_selectionBoundsMm = QRectF();
+    m_showPasteBarAtAnchor = false;
     update();
 }
 
@@ -1076,11 +1240,151 @@ void Canvas::deleteSelection() {
     update();
 }
 
-void Canvas::beginLassoSelect(const QPointF& worldPos) {
-    if (!m_selectedIndices.empty() &&
-        m_selectionBoundsMm.adjusted(-3.0, -3.0, 3.0, 3.0).contains(worldPos)) {
-        beginSelectionDrag(worldPos);
+QPointF Canvas::rotationHandleScreenPos(const QPointF& origin, qreal ppm) const {
+    const QRectF boxScreen(origin + m_selectionBoundsMm.topLeft() * ppm,
+                           QSizeF(m_selectionBoundsMm.width() * ppm,
+                                  m_selectionBoundsMm.height() * ppm));
+    return QPointF(boxScreen.center().x(), boxScreen.top() - 32.0);
+}
+
+void Canvas::notifySelectionUi(const QPointF& origin, qreal ppm) {
+    const bool hasSelection = !m_selectedIndices.empty() &&
+                              !m_selectionBoundsMm.isEmpty() &&
+                              !m_isDraggingSelection &&
+                              !m_isRotatingSelection;
+    const bool hasClip = !m_clipboardStrokes.empty();
+    const bool showPasteOnly = !hasSelection && m_showPasteBarAtAnchor && hasClip &&
+                               !m_isSelectingLasso && !m_isDraggingSelection && !m_isRotatingSelection;
+    const bool showBar = hasSelection || showPasteOnly;
+
+    QRect screenRect;
+    if (hasSelection) {
+        const QRectF boxScreen(origin + m_selectionBoundsMm.topLeft() * ppm,
+                               QSizeF(m_selectionBoundsMm.width() * ppm,
+                                      m_selectionBoundsMm.height() * ppm));
+        screenRect = boxScreen.adjusted(-6.0, -6.0, 6.0, 6.0).toAlignedRect();
+    } else if (showPasteOnly) {
+        const QPoint pt = (origin + m_pasteAnchorWorldMm * ppm).toPoint();
+        screenRect = QRect(pt.x(), pt.y(), 1, 1);
+    }
+
+    if (showBar != m_lastSelBarVisible ||
+        (showBar && screenRect != m_lastSelScreenRect) ||
+        hasSelection != m_lastSelHasSelection ||
+        hasClip != m_lastSelHasClipboard) {
+        m_lastSelBarVisible = showBar;
+        m_lastSelScreenRect = screenRect;
+        m_lastSelHasSelection = hasSelection;
+        m_lastSelHasClipboard = hasClip;
+        emit selectionUiChanged(showBar, screenRect, hasSelection, hasClip);
+    }
+}
+
+void Canvas::copySelection() {
+    if (m_selectedIndices.empty()) {
         return;
+    }
+    m_clipboardStrokes.clear();
+    m_clipboardStrokes.reserve(m_selectedIndices.size());
+    for (size_t idx : m_selectedIndices) {
+        if (idx < m_strokes.size()) {
+            m_clipboardStrokes.push_back(m_strokes[idx]);
+        }
+    }
+    showToast("Copied");
+    update();
+}
+
+void Canvas::duplicateSelection() {
+    if (m_selectedIndices.empty()) {
+        return;
+    }
+    pushUndoSnapshot(m_strokes);
+
+    const QPointF offsetMm(6.0, 6.0);
+    std::vector<size_t> newSelection;
+    newSelection.reserve(m_selectedIndices.size());
+
+    for (size_t idx : m_selectedIndices) {
+        if (idx >= m_strokes.size()) {
+            continue;
+        }
+        Stroke copy = m_strokes[idx];
+        for (StrokePoint& pt : copy.points) {
+            pt.pos += offsetMm;
+        }
+        copy.boundsMm.translate(offsetMm);
+        stampStrokeToCache(copy);
+        newSelection.push_back(m_strokes.size());
+        m_strokes.push_back(std::move(copy));
+    }
+
+    m_selectedIndices = std::move(newSelection);
+    recomputeSelectionBounds();
+    showToast("Duplicated");
+    update();
+}
+
+void Canvas::pasteClipboard() {
+    if (m_clipboardStrokes.empty()) {
+        return;
+    }
+    pushUndoSnapshot(m_strokes);
+
+    // Paste centered at the tapped Lasso anchor if active, otherwise at viewport center.
+    QRectF clipBounds;
+    for (size_t i = 0; i < m_clipboardStrokes.size(); ++i) {
+        const QRectF b = StrokeMath::paddedBoundsMm(m_clipboardStrokes[i]);
+        clipBounds = (i == 0) ? b : clipBounds.united(b);
+    }
+    QPointF targetCenterMm;
+    if (m_showPasteBarAtAnchor) {
+        targetCenterMm = m_pasteAnchorWorldMm;
+        m_showPasteBarAtAnchor = false;
+    } else {
+        QPointF origin;
+        qreal ppm = 1.0;
+        computeView(origin, ppm);
+        targetCenterMm = visibleWorldRect(origin, ppm).center();
+    }
+    const QPointF offsetMm = targetCenterMm - clipBounds.center();
+
+    std::vector<size_t> newSelection;
+    newSelection.reserve(m_clipboardStrokes.size());
+    for (const Stroke& src : m_clipboardStrokes) {
+        Stroke copy = src;
+        for (StrokePoint& pt : copy.points) {
+            pt.pos += offsetMm;
+        }
+        copy.boundsMm.translate(offsetMm);
+        stampStrokeToCache(copy);
+        newSelection.push_back(m_strokes.size());
+        m_strokes.push_back(std::move(copy));
+    }
+
+    m_toolMode = ToolMode::Lasso;
+    emit toolModeChanged(ToolMode::Lasso);
+    m_selectedIndices = std::move(newSelection);
+    recomputeSelectionBounds();
+    showToast("Pasted");
+    update();
+}
+
+void Canvas::beginLassoSelect(const QPointF& worldPos) {
+    if (!m_selectedIndices.empty() && !m_selectionBoundsMm.isEmpty()) {
+        QPointF origin;
+        qreal ppm = 1.0;
+        computeView(origin, ppm);
+        const QPointF screenPos = origin + worldPos * ppm;
+        const QPointF handlePos = rotationHandleScreenPos(origin, ppm);
+        if (std::hypot(screenPos.x() - handlePos.x(), screenPos.y() - handlePos.y()) <= 20.0) {
+            beginSelectionRotate(worldPos);
+            return;
+        }
+        if (m_selectionBoundsMm.adjusted(-3.0, -3.0, 3.0, 3.0).contains(worldPos)) {
+            beginSelectionDrag(worldPos);
+            return;
+        }
     }
     clearSelection();
     m_isSelectingLasso = true;
@@ -1090,6 +1394,10 @@ void Canvas::beginLassoSelect(const QPointF& worldPos) {
 }
 
 void Canvas::continueLassoSelect(const QPointF& worldPos) {
+    if (m_isRotatingSelection) {
+        continueSelectionRotate(worldPos);
+        return;
+    }
     if (m_isDraggingSelection) {
         continueSelectionDrag(worldPos);
         return;
@@ -1106,6 +1414,10 @@ void Canvas::continueLassoSelect(const QPointF& worldPos) {
 }
 
 void Canvas::endLassoSelect() {
+    if (m_isRotatingSelection) {
+        endSelectionRotate();
+        return;
+    }
     if (m_isDraggingSelection) {
         endSelectionDrag();
         return;
@@ -1116,8 +1428,12 @@ void Canvas::endLassoSelect() {
     m_isSelectingLasso = false;
 
     m_selectedIndices.clear();
-    if (m_lassoWorldPoints.size() >= 3) {
-        const QRectF lassoBounds = m_lassoWorldPoints.boundingRect();
+    const QRectF lassoBounds = m_lassoWorldPoints.boundingRect();
+    const bool isSingleTap =
+        !m_lassoWorldPoints.isEmpty() &&
+        lassoBounds.width() < 2.2 && lassoBounds.height() < 2.2;
+
+    if (!isSingleTap && m_lassoWorldPoints.size() >= 3) {
         for (size_t i = 0; i < m_strokes.size(); ++i) {
             if (!lassoBounds.intersects(StrokeMath::paddedBoundsMm(m_strokes[i]))) {
                 continue;
@@ -1127,12 +1443,19 @@ void Canvas::endLassoSelect() {
             }
         }
     }
+
+    if (isSingleTap && m_selectedIndices.empty() && !m_clipboardStrokes.empty()) {
+        m_pasteAnchorWorldMm = m_lassoWorldPoints.first();
+        m_showPasteBarAtAnchor = true;
+    } else {
+        m_showPasteBarAtAnchor = false;
+    }
     m_lassoWorldPoints.clear();
     recomputeSelectionBounds();
     update();
 }
 
-void Canvas::beginSelectionDrag(const QPointF& worldPos) {
+void Canvas::liftSelectionToDragging() {
     if (m_selectedIndices.empty()) {
         return;
     }
@@ -1171,7 +1494,26 @@ void Canvas::beginSelectionDrag(const QPointF& worldPos) {
     } else {
         m_inkCacheDirty = true;
     }
+}
 
+void Canvas::finishSelectionTransform() {
+    m_selectedIndices.clear();
+    for (Stroke& s : m_draggingStrokes) {
+        stampStrokeToCache(s);
+        m_selectedIndices.push_back(m_strokes.size());
+        m_strokes.push_back(std::move(s));
+    }
+    m_draggingStrokes.clear();
+    m_rotateOriginalStrokes.clear();
+    recomputeSelectionBounds();
+    update();
+}
+
+void Canvas::beginSelectionDrag(const QPointF& worldPos) {
+    if (m_selectedIndices.empty()) {
+        return;
+    }
+    liftSelectionToDragging();
     m_isDraggingSelection = true;
     m_lastDragWorldPos = worldPos;
     update();
@@ -1201,21 +1543,63 @@ void Canvas::endSelectionDrag() {
         return;
     }
     m_isDraggingSelection = false;
-    m_selectedIndices.clear();
-    for (Stroke& s : m_draggingStrokes) {
-        stampStrokeToCache(s);
-        m_selectedIndices.push_back(m_strokes.size());
-        m_strokes.push_back(std::move(s));
+    finishSelectionTransform();
+}
+
+void Canvas::beginSelectionRotate(const QPointF& worldPos) {
+    if (m_selectedIndices.empty()) {
+        return;
     }
-    m_draggingStrokes.clear();
+    m_rotateCenterMm = m_selectionBoundsMm.center();
+    m_rotateStartAngleRad = std::atan2(worldPos.y() - m_rotateCenterMm.y(),
+                                       worldPos.x() - m_rotateCenterMm.x());
+    m_rotateCurrentAngleDeg = 0.0;
+    liftSelectionToDragging();
+    m_rotateOriginalStrokes = m_draggingStrokes;
+    m_isRotatingSelection = true;
+    update();
+}
+
+void Canvas::continueSelectionRotate(const QPointF& worldPos) {
+    if (!m_isRotatingSelection) {
+        return;
+    }
+    const qreal curAngle = std::atan2(worldPos.y() - m_rotateCenterMm.y(),
+                                      worldPos.x() - m_rotateCenterMm.x());
+    const qreal deltaRad = curAngle - m_rotateStartAngleRad;
+    m_rotateCurrentAngleDeg = deltaRad * (180.0 / 3.14159265358979323846);
+
+    const qreal cosA = std::cos(deltaRad);
+    const qreal sinA = std::sin(deltaRad);
+
+    for (size_t sIdx = 0; sIdx < m_rotateOriginalStrokes.size(); ++sIdx) {
+        const Stroke& src = m_rotateOriginalStrokes[sIdx];
+        Stroke& dst = m_draggingStrokes[sIdx];
+        for (size_t pIdx = 0; pIdx < src.points.size(); ++pIdx) {
+            const QPointF rel = src.points[pIdx].pos - m_rotateCenterMm;
+            dst.points[pIdx].pos = QPointF(
+                m_rotateCenterMm.x() + rel.x() * cosA - rel.y() * sinA,
+                m_rotateCenterMm.y() + rel.x() * sinA + rel.y() * cosA);
+        }
+        StrokeMath::recomputeBounds(dst);
+    }
     recomputeSelectionBounds();
     update();
+}
+
+void Canvas::endSelectionRotate() {
+    if (!m_isRotatingSelection) {
+        return;
+    }
+    m_isRotatingSelection = false;
+    finishSelectionTransform();
 }
 
 // --- Input Events ---
 
 void Canvas::tabletEvent(QTabletEvent* event) {
-    if (!m_isDrawing && !m_isErasing && !m_isSelectingLasso && !m_isDraggingSelection &&
+    if (!m_isDrawing && !m_isErasing && !m_isSelectingLasso &&
+        !m_isDraggingSelection && !m_isRotatingSelection &&
         !m_isPenPanning && childAt(event->position().toPoint()) != nullptr) {
         event->ignore();
         return;
@@ -1413,7 +1797,7 @@ void Canvas::tabletEvent(QTabletEvent* event) {
             } else {
                 continueErase(worldPos);
             }
-        } else if (m_isSelectingLasso || m_isDraggingSelection) {
+        } else if (m_isSelectingLasso || m_isDraggingSelection || m_isRotatingSelection) {
             if (event->pressure() <= 0.0 && event->buttons() == Qt::NoButton) {
                 endLassoSelect();
             } else {
@@ -1436,7 +1820,7 @@ void Canvas::tabletEvent(QTabletEvent* event) {
             update();
         } else if (m_isErasing) {
             endErase();
-        } else if (m_isSelectingLasso || m_isDraggingSelection) {
+        } else if (m_isSelectingLasso || m_isDraggingSelection || m_isRotatingSelection) {
             endLassoSelect();
         } else {
             endStroke();
@@ -1494,7 +1878,7 @@ void Canvas::mouseMoveEvent(QMouseEvent* event) {
     } else if (m_isErasing) {
         continueErase(screenToWorld(event->position()));
         event->accept();
-    } else if (m_isSelectingLasso || m_isDraggingSelection) {
+    } else if (m_isSelectingLasso || m_isDraggingSelection || m_isRotatingSelection) {
         continueLassoSelect(screenToWorld(event->position()));
         event->accept();
     } else if (m_isDrawing) {
@@ -1519,7 +1903,7 @@ void Canvas::mouseReleaseEvent(QMouseEvent* event) {
         endErase();
         event->accept();
     } else if (event->button() == Qt::LeftButton &&
-               (m_isSelectingLasso || m_isDraggingSelection)) {
+               (m_isSelectingLasso || m_isDraggingSelection || m_isRotatingSelection)) {
         endLassoSelect();
         event->accept();
     } else if (event->button() == Qt::LeftButton && m_isDrawing) {
@@ -1585,6 +1969,21 @@ void Canvas::keyPressEvent(QKeyEvent* event) {
         event->accept();
         return;
     }
+    if ((event->modifiers() & Qt::ControlModifier) && event->key() == Qt::Key_C) {
+        copySelection();
+        event->accept();
+        return;
+    }
+    if ((event->modifiers() & Qt::ControlModifier) && event->key() == Qt::Key_D) {
+        duplicateSelection();
+        event->accept();
+        return;
+    }
+    if ((event->modifiers() & Qt::ControlModifier) && event->key() == Qt::Key_V) {
+        pasteClipboard();
+        event->accept();
+        return;
+    }
     if ((event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace) &&
         (!m_selectedIndices.empty() || !m_draggingStrokes.empty())) {
         deleteSelection();
@@ -1610,55 +2009,46 @@ bool Canvas::event(QEvent* e) {
         const auto& pts = touchEvent->points();
 
         if (e->type() == QEvent::TouchBegin) {
-            m_gestureMaxFingers = pts.size();
+            m_gestureMaxFingers = 0;
             m_gestureMaxMovePx = 0.0;
+            m_gestureSawPalm = false;
             m_gestureTimer.restart();
-            for (int i = 0; i < 3; ++i) {
-                if (i < pts.size()) {
-                    m_gestureIds[i] = pts[i].id();
-                    m_gestureStartPos[i] = pts[i].position();
-                } else {
-                    m_gestureIds[i] = -1;
-                }
+            for (int i = 0; i < 4; ++i) {
+                m_gestureIds[i] = -1;
             }
             if (m_inertiaTimer.isActive()) {
                 stopInertia(true);
             }
-        } else {
-            if (pts.size() > m_gestureMaxFingers) {
-                m_gestureMaxFingers = pts.size();
-                for (int i = 0; i < 3 && i < pts.size(); ++i) {
-                    bool found = false;
-                    for (int j = 0; j < 3; ++j) {
-                        if (m_gestureIds[j] == pts[i].id()) {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found) {
-                        for (int j = 0; j < 3; ++j) {
-                            if (m_gestureIds[j] == -1) {
-                                m_gestureIds[j] = pts[i].id();
-                                m_gestureStartPos[j] = pts[i].position();
-                                break;
-                            }
-                        }
-                    }
+        }
+
+        // Count distinct finger IDs across the whole tap (handles staggered
+        // 3-finger landings where finger 1 lifts a few ms before finger 3 lands).
+        for (const auto& pt : pts) {
+            if (looksLikePalm(pt)) {
+                m_gestureSawPalm = true;
+            }
+            int slot = -1;
+            for (int j = 0; j < 4; ++j) {
+                if (m_gestureIds[j] == pt.id()) {
+                    slot = j;
+                    break;
                 }
             }
-            for (const auto& pt : pts) {
-                for (int j = 0; j < 3; ++j) {
-                    if (m_gestureIds[j] == pt.id()) {
-                        const qreal d = std::hypot(pt.position().x() - m_gestureStartPos[j].x(),
-                                                   pt.position().y() - m_gestureStartPos[j].y());
-                        m_gestureMaxMovePx = std::max(m_gestureMaxMovePx, d);
-                        break;
-                    }
+            if (slot == -1) {
+                if (m_gestureMaxFingers < 4) {
+                    m_gestureIds[m_gestureMaxFingers] = pt.id();
+                    m_gestureStartPos[m_gestureMaxFingers] = pt.position();
                 }
+                ++m_gestureMaxFingers;
+            } else {
+                const qreal d = std::hypot(pt.position().x() - m_gestureStartPos[slot].x(),
+                                           pt.position().y() - m_gestureStartPos[slot].y());
+                m_gestureMaxMovePx = std::max(m_gestureMaxMovePx, d);
             }
         }
 
-        if (m_isDrawing || m_isErasing || m_isSelectingLasso || m_isDraggingSelection) {
+        if (m_isDrawing || m_isErasing || m_isSelectingLasso ||
+            m_isDraggingSelection || m_isRotatingSelection) {
             resetTouchIds();
             e->accept();
             return true;
@@ -1666,7 +2056,16 @@ bool Canvas::event(QEvent* e) {
 
         const bool penNearby = m_hasSeenPen && (m_lastPenTimer.elapsed() < kPenPalmCooldownMs);
 
-        if (pts.size() >= 2) {
+        if (pts.size() >= 3) {
+            // Don't pinch/pan when 3+ fingers are down (keeps 3-finger Redo rock-steady).
+            stopInertia(false);
+            resetTouchIds();
+            m_panVelocityPxPerSec = QPointF(0.0, 0.0);
+            e->accept();
+            return true;
+        }
+
+        if (pts.size() == 2) {
             stopInertia(false);
             m_isPanningTouch = false;
             m_panTouchId = -1;
@@ -1758,23 +2157,42 @@ bool Canvas::event(QEvent* e) {
         const int tapFingers = m_gestureMaxFingers;
         const qint64 tapDurationMs = m_gestureTimer.isValid() ? m_gestureTimer.elapsed() : 9999;
         const qreal tapMovePx = m_gestureMaxMovePx;
+        const bool sawPalm = m_gestureSawPalm;
         m_gestureMaxFingers = 0;
         m_gestureMaxMovePx = 0.0;
-        for (int i = 0; i < 3; ++i) {
+        m_gestureSawPalm = false;
+        for (int i = 0; i < 4; ++i) {
             m_gestureIds[i] = -1;
         }
         resetTouchIds();
 
-        if (e->type() == QEvent::TouchEnd &&
-            tapDurationMs < kTapMaxDurationMs && tapMovePx < kTapMaxMovePx &&
-            !m_isDrawing && !m_isErasing) {
-            if (tapFingers == 2) {
-                undo();
+        const bool debounced =
+            m_lastTapActionTimer.isValid() && m_lastTapActionTimer.elapsed() < kTapDebounceMs;
+        const bool penActiveNow = m_hasSeenPen && (m_lastPenTimer.elapsed() < 120);
+
+        if (!debounced && !sawPalm && !m_isDrawing && !m_isErasing) {
+            // 3-finger tap -> Redo:
+            // On Windows 11, when 3-finger touch gestures are enabled, the OS often
+            // sends TouchCancel as soon as the 3rd finger touches down (sometimes
+            // BEFORE Qt even receives the 3rd point, leaving tapFingers == 2!).
+            const bool is3FingerEnd =
+                (e->type() == QEvent::TouchEnd && tapFingers == 3);
+            const bool is3FingerWinCancel =
+                (e->type() == QEvent::TouchCancel &&
+                 (tapFingers == 3 || (tapFingers == 2 && isActiveWindow() && !penActiveNow)));
+
+            if ((is3FingerEnd || is3FingerWinCancel) &&
+                tapDurationMs < kTap3MaxDurationMs && tapMovePx < kTap3MaxMovePx) {
+                m_lastTapActionTimer.restart();
+                redo();
                 e->accept();
                 return true;
             }
-            if (tapFingers == 3) {
-                redo();
+
+            if (e->type() == QEvent::TouchEnd && tapFingers == 2 &&
+                tapDurationMs < kTap2MaxDurationMs && tapMovePx < kTap2MaxMovePx) {
+                m_lastTapActionTimer.restart();
+                undo();
                 e->accept();
                 return true;
             }

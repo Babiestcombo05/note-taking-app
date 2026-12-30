@@ -1,6 +1,8 @@
 #include "ui/ToolDialogs.h"
+#include "canvas/CanvasRenderer.h"
 #include "ui/Icons.h"
 
+#include <QButtonGroup>
 #include <QColorDialog>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -24,14 +26,13 @@
 namespace {
 class PenPreviewWidget : public QWidget {
 public:
-    PenPreviewWidget(const QColor& color, qreal widthMm, QWidget* parent = nullptr)
-        : QWidget(parent), m_color(color), m_widthMm(widthMm) {
-        setFixedHeight(64);
+    explicit PenPreviewWidget(const ToolDialogs::PenSettingsState& state, QWidget* parent = nullptr)
+        : QWidget(parent), m_state(state) {
+        setFixedHeight(68);
     }
 
-    void updatePen(const QColor& color, qreal widthMm) {
-        m_color = color;
-        m_widthMm = widthMm;
+    void updatePen(const ToolDialogs::PenSettingsState& state) {
+        m_state = state;
         update();
     }
 
@@ -43,23 +44,116 @@ protected:
         p.setPen(QPen(QColor("#E2E8F0"), 1.0));
         p.drawRoundedRect(rect().adjusted(0, 0, -1, -1), 8, 8);
 
+        // Render a realistic pressure-swept S-curve using the exact CanvasRenderer::drawStroke
+        // so Stylus, Ballpoint, Fountain, Highlighter, and Pressure Sensitivity preview accurately!
         constexpr qreal previewPpm = 4.5;
-        const qreal w = width();
-        const qreal h = height();
-        QPainterPath path;
-        path.moveTo(22.0, h * 0.62);
-        path.cubicTo(w * 0.35, h * 0.10, w * 0.65, h * 0.90, w - 22.0, h * 0.38);
+        const qreal wMm = width() / previewPpm;
+        const qreal hMm = height() / previewPpm;
 
-        p.setPen(QPen(m_color, std::max(0.8, m_widthMm * previewPpm),
-                      Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        p.setBrush(Qt::NoBrush);
-        p.drawPath(path);
+        Stroke sample;
+        sample.color = m_state.color;
+        sample.baseWidth = m_state.widthMm;
+        sample.penType = m_state.penType;
+        sample.pressureSensitivity = m_state.pressureSensitivity;
+
+        constexpr int steps = 42;
+        sample.points.reserve(steps + 1);
+        for (int i = 0; i <= steps; ++i) {
+            const qreal t = static_cast<qreal>(i) / steps;
+            const qreal x = 5.0 + t * (wMm - 10.0);
+            const qreal y = hMm * 0.50 - std::sin(t * 2.0 * 3.14159265) * (hMm * 0.24);
+            // Natural light -> firm -> light pressure arch across the preview stroke.
+            const qreal pressure = 0.15 + 0.80 * std::sin(t * 3.14159265);
+            sample.points.push_back(StrokePoint{QPointF(x, y), pressure});
+        }
+
+        CanvasRenderer::drawStroke(p, sample, QPointF(0.0, 0.0), previewPpm);
     }
 
 private:
-    QColor m_color;
-    qreal m_widthMm;
+    ToolDialogs::PenSettingsState m_state;
 };
+
+void showAdvancedPenOptions(QWidget* parentDlg, qreal& pressureSensInOut, qreal& stabInOut) {
+    QDialog adv(parentDlg);
+    adv.setWindowTitle("Advanced Options");
+    adv.setMinimumWidth(310);
+
+    qreal tempSens = pressureSensInOut;
+    qreal tempStab = stabInOut;
+
+    auto* layout = new QVBoxLayout(&adv);
+    layout->setSpacing(10);
+
+    // --- Pressure Sensitivity ---
+    auto* sensHeader = new QHBoxLayout();
+    auto* sensTitle = new QLabel("Pressure Sensitivity", &adv);
+    sensTitle->setStyleSheet("font-weight: 600;");
+    auto* sensValLbl = new QLabel(QString("%1%").arg(qRound(tempSens * 100.0)), &adv);
+    sensValLbl->setStyleSheet("color: #2563EB; font-weight: 600;");
+    sensHeader->addWidget(sensTitle);
+    sensHeader->addStretch(1);
+    sensHeader->addWidget(sensValLbl);
+    layout->addLayout(sensHeader);
+
+    auto* sensSlider = new QSlider(Qt::Horizontal, &adv);
+    sensSlider->setRange(0, 100);
+    sensSlider->setValue(qRound(std::clamp(tempSens, 0.0, 1.0) * 100.0));
+    layout->addWidget(sensSlider);
+
+    auto* sensHint = new QLabel("0% = uniform width  •  100% = strong thick/thin contrast", &adv);
+    sensHint->setStyleSheet("color: #64748B; font-size: 11px;");
+    layout->addWidget(sensHint);
+
+    // --- Stabilization ---
+    auto* stabHeader = new QHBoxLayout();
+    auto* stabTitle = new QLabel("Stabilization", &adv);
+    stabTitle->setStyleSheet("font-weight: 600; padding-top: 4px;");
+    auto* stabValLbl = new QLabel(QString("%1%").arg(qRound(tempStab * 100.0)), &adv);
+    stabValLbl->setStyleSheet("color: #2563EB; font-weight: 600; padding-top: 4px;");
+    stabHeader->addWidget(stabTitle);
+    stabHeader->addStretch(1);
+    stabHeader->addWidget(stabValLbl);
+    layout->addLayout(stabHeader);
+
+    auto* stabSlider = new QSlider(Qt::Horizontal, &adv);
+    stabSlider->setRange(0, 100);
+    stabSlider->setValue(qRound(std::clamp(tempStab, 0.0, 1.0) * 100.0));
+    layout->addWidget(stabSlider);
+
+    auto* stabHint = new QLabel("0% = raw pen input  •  100% = extra-smooth steady strokes", &adv);
+    stabHint->setStyleSheet("color: #64748B; font-size: 11px;");
+    layout->addWidget(stabHint);
+
+    QObject::connect(sensSlider, &QSlider::valueChanged, &adv, [&](int v) {
+        tempSens = v / 100.0;
+        sensValLbl->setText(QString("%1%").arg(v));
+    });
+    QObject::connect(stabSlider, &QSlider::valueChanged, &adv, [&](int v) {
+        tempStab = v / 100.0;
+        stabValLbl->setText(QString("%1%").arg(v));
+    });
+
+    auto* btnRow = new QHBoxLayout();
+    auto* resetBtn = new QPushButton("Reset Defaults", &adv);
+    auto* okBtn = new QPushButton("Done", &adv);
+    okBtn->setObjectName("primaryBtn");
+    btnRow->addWidget(resetBtn);
+    btnRow->addStretch(1);
+    btnRow->addWidget(okBtn);
+    layout->addLayout(btnRow);
+
+    QObject::connect(resetBtn, &QPushButton::clicked, &adv, [&]() {
+        sensSlider->setValue(50);
+        stabSlider->setValue(35);
+    });
+    QObject::connect(okBtn, &QPushButton::clicked, &adv, &QDialog::accept);
+
+    if (adv.exec() == QDialog::Accepted) {
+        pressureSensInOut = tempSens;
+        stabInOut = tempStab;
+    }
+}
 
 class EraserPreviewWidget : public QWidget {
 public:
@@ -133,29 +227,69 @@ QPoint anchorNearButton(QWidget* btn, const QSize& dlgSize, BarEdge edge, QWidge
 }
 
 PenDialogResult showPenSettings(QWidget* parentWindow, QWidget* anchorBtn, BarEdge edge,
-                                QColor& colorInOut, qreal& widthMmInOut) {
+                                PenSettingsState& stateInOut) {
     QDialog dlg(parentWindow);
     dlg.setWindowTitle("Pen Settings");
-    dlg.setMinimumWidth(330);
+    dlg.setMinimumWidth(346);
 
-    QColor tempColor = colorInOut;
-    qreal tempWidth = widthMmInOut;
+    PenSettingsState temp = stateInOut;
     PenDialogResult result = PenDialogResult::Cancelled;
 
     auto* layout = new QVBoxLayout(&dlg);
-    auto* preview = new PenPreviewWidget(tempColor, tempWidth, &dlg);
+    layout->setSpacing(8);
+
+    auto* preview = new PenPreviewWidget(temp, &dlg);
     layout->addWidget(preview);
 
+    // --- Pen Type selector ---
+    layout->addWidget(new QLabel("Pen Type:", &dlg));
+    auto* typeRow = new QHBoxLayout();
+    typeRow->setSpacing(6);
+    auto* typeGroup = new QButtonGroup(&dlg);
+    typeGroup->setExclusive(true);
+
+    struct TypeOption {
+        PenType type;
+        const char* label;
+        const char* tip;
+    };
+    const TypeOption typeOptions[] = {
+        {PenType::Stylus,    "Stylus",    "Balanced everyday digital pen"},
+        {PenType::Ballpoint, "Ballpoint", "Crisp, nearly uniform width"},
+        {PenType::Fountain,  "Fountain",  "Expressive thick/thin calligraphy & tapered tips"},
+    };
+    const QString typeBtnStyle =
+        "QPushButton { background: #F8FAFC; color: #0F172A; border: 1px solid #CBD5E1;"
+        "  border-radius: 7px; padding: 6px 8px; font-size: 12px; font-weight: 500; }"
+        "QPushButton:hover { background: #E2E8F0; }"
+        "QPushButton:checked { background: #1E293B; color: #FFFFFF; border-color: #1E293B; }";
+
+    for (const auto& opt : typeOptions) {
+        auto* btn = new QPushButton(opt.label, &dlg);
+        btn->setCheckable(true);
+        btn->setChecked(temp.penType == opt.type);
+        btn->setToolTip(opt.tip);
+        btn->setStyleSheet(typeBtnStyle);
+        typeGroup->addButton(btn, static_cast<int>(opt.type));
+        typeRow->addWidget(btn);
+        QObject::connect(btn, &QPushButton::clicked, &dlg, [&, t = opt.type]() {
+            temp.penType = t;
+            preview->updatePen(temp);
+        });
+    }
+    layout->addLayout(typeRow);
+
+    // --- Color selector ---
     layout->addWidget(new QLabel("Color:", &dlg));
     auto* colorRow = new QHBoxLayout();
     const QList<QColor> palette = {
         QColor("#1F2937"), QColor("#2563EB"), QColor("#DC2626"),
-        QColor("#16A34A"), QColor("#7C3AED"), QColor("#EA580C"), QColor("#0891B2")
+        QColor("#16A34A"), QColor("#7C3AED"), QColor("#EA580C"), QColor("#EAB308")
     };
     QList<QPushButton*> swatchBtns;
     auto refreshDots = [&]() {
         for (int i = 0; i < palette.size(); ++i) {
-            swatchBtns[i]->setIcon(Icons::makeColorDotIcon(palette[i], palette[i] == tempColor));
+            swatchBtns[i]->setIcon(Icons::makeColorDotIcon(palette[i], palette[i] == temp.color));
         }
     };
     for (const QColor& c : palette) {
@@ -166,9 +300,9 @@ PenDialogResult showPenSettings(QWidget* parentWindow, QWidget* anchorBtn, BarEd
         swatchBtns.append(b);
         colorRow->addWidget(b);
         QObject::connect(b, &QPushButton::clicked, &dlg, [&, c]() {
-            tempColor = c;
+            temp.color = c;
             refreshDots();
-            preview->updatePen(tempColor, tempWidth);
+            preview->updatePen(temp);
         });
     }
     auto* customColBtn = new QPushButton("Custom…", &dlg);
@@ -177,47 +311,65 @@ PenDialogResult showPenSettings(QWidget* parentWindow, QWidget* anchorBtn, BarEd
     layout->addLayout(colorRow);
 
     QObject::connect(customColBtn, &QPushButton::clicked, &dlg, [&]() {
-        const QColor chosen = QColorDialog::getColor(tempColor, &dlg, "Choose Pen Color");
+        const QColor chosen = QColorDialog::getColor(temp.color, &dlg, "Choose Pen Color");
         if (chosen.isValid()) {
-            tempColor = chosen;
+            temp.color = chosen;
             refreshDots();
-            preview->updatePen(tempColor, tempWidth);
+            preview->updatePen(temp);
         }
     });
 
+    // --- Size slider ---
     layout->addWidget(new QLabel("Size:", &dlg));
     auto* sliderRow = new QHBoxLayout();
     auto* slider = new QSlider(Qt::Horizontal, &dlg);
     slider->setRange(15, 400);
-    slider->setValue(qRound(std::clamp(tempWidth, 0.15, 4.00) * 100.0));
+    slider->setValue(qRound(std::clamp(temp.widthMm, 0.15, 4.00) * 100.0));
 
     auto* spin = new QDoubleSpinBox(&dlg);
     spin->setRange(0.15, 4.00);
     spin->setSingleStep(0.05);
     spin->setDecimals(2);
     spin->setSuffix(" mm");
-    spin->setValue(std::clamp(tempWidth, 0.15, 4.00));
+    spin->setValue(std::clamp(temp.widthMm, 0.15, 4.00));
 
     sliderRow->addWidget(slider, 1);
     sliderRow->addWidget(spin);
     layout->addLayout(sliderRow);
 
     QObject::connect(slider, &QSlider::valueChanged, &dlg, [&](int val) {
-        tempWidth = val / 100.0;
-        if (std::abs(spin->value() - tempWidth) > 0.001) {
-            spin->setValue(tempWidth);
+        temp.widthMm = val / 100.0;
+        if (std::abs(spin->value() - temp.widthMm) > 0.001) {
+            spin->setValue(temp.widthMm);
         }
-        preview->updatePen(tempColor, tempWidth);
+        preview->updatePen(temp);
     });
     QObject::connect(spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dlg, [&](double val) {
-        tempWidth = val;
+        temp.widthMm = val;
         const int sv = qRound(val * 100.0);
         if (slider->value() != sv) {
             slider->setValue(sv);
         }
-        preview->updatePen(tempColor, tempWidth);
+        preview->updatePen(temp);
     });
 
+    // --- Advanced Options submenu button ---
+    auto* advBtn = new QPushButton(&dlg);
+    auto refreshAdvBtnText = [&]() {
+        advBtn->setText(QString("Advanced Options…  (Pressure %1% • Stab %2%)")
+                            .arg(qRound(temp.pressureSensitivity * 100.0))
+                            .arg(qRound(temp.stabilization * 100.0)));
+    };
+    refreshAdvBtnText();
+    layout->addWidget(advBtn);
+
+    QObject::connect(advBtn, &QPushButton::clicked, &dlg, [&]() {
+        showAdvancedPenOptions(&dlg, temp.pressureSensitivity, temp.stabilization);
+        refreshAdvBtnText();
+        preview->updatePen(temp);
+    });
+
+    // --- Footer actions ---
     auto* actionRow = new QHBoxLayout();
     auto* savePenBtn = new QPushButton("+ Save Pen", &dlg);
     auto* applyBtn = new QPushButton("Apply", &dlg);
@@ -239,8 +391,238 @@ PenDialogResult showPenSettings(QWidget* parentWindow, QWidget* anchorBtn, BarEd
     dlg.adjustSize();
     dlg.move(anchorNearButton(anchorBtn, dlg.size(), edge, parentWindow));
     if (dlg.exec() == QDialog::Accepted && result != PenDialogResult::Cancelled) {
-        colorInOut = tempColor;
-        widthMmInOut = tempWidth;
+        stateInOut = temp;
+    } else {
+        result = PenDialogResult::Cancelled;
+    }
+    return result;
+}
+
+PenDialogResult showMarkerSettings(QWidget* parentWindow, QWidget* anchorBtn, BarEdge edge,
+                                   MarkerSettingsState& stateInOut) {
+    class MarkerPreviewWidget : public QWidget {
+    public:
+        explicit MarkerPreviewWidget(const MarkerSettingsState& st, QWidget* parent = nullptr)
+            : QWidget(parent), m_state(st) {
+            setFixedHeight(66);
+        }
+        void updateMarker(const MarkerSettingsState& st) {
+            m_state = st;
+            update();
+        }
+    protected:
+        void paintEvent(QPaintEvent*) override {
+            QPainter p(this);
+            p.setRenderHint(QPainter::Antialiasing, true);
+            p.fillRect(rect(), Qt::white);
+            p.setPen(QPen(QColor("#E2E8F0"), 1.0));
+            p.drawRoundedRect(rect().adjusted(0, 0, -1, -1), 8, 8);
+
+            // Subtle sample text behind the marker so translucency feels real.
+            p.setPen(QColor("#475569"));
+            QFont f = p.font();
+            f.setPointSizeF(11.0);
+            p.setFont(f);
+            p.drawText(rect(), Qt::AlignCenter, "Highlighted note text");
+
+            constexpr qreal previewPpm = 2.8;
+            const qreal wMm = width() / previewPpm;
+            const qreal hMm = height() / previewPpm;
+
+            Stroke sample;
+            sample.color = m_state.color;
+            sample.baseWidth = m_state.widthMm;
+            sample.penType = PenType::Highlighter;
+            sample.markerShape = m_state.shape;
+
+            if (m_state.mode == MarkerMode::Vectorial) {
+                sample.points.push_back(StrokePoint{QPointF(10.0, hMm * 0.50), 0.5});
+                sample.points.push_back(StrokePoint{QPointF(wMm - 10.0, hMm * 0.50), 0.5});
+            } else {
+                constexpr int steps = 28;
+                for (int i = 0; i <= steps; ++i) {
+                    const qreal t = static_cast<qreal>(i) / steps;
+                    const qreal x = 10.0 + t * (wMm - 20.0);
+                    const qreal y = hMm * 0.50 - std::sin(t * 2.0 * 3.14159265) * (hMm * 0.14);
+                    sample.points.push_back(StrokePoint{QPointF(x, y), 0.5});
+                }
+            }
+            CanvasRenderer::drawStroke(p, sample, QPointF(0.0, 0.0), previewPpm);
+        }
+    private:
+        MarkerSettingsState m_state;
+    };
+
+    QDialog dlg(parentWindow);
+    dlg.setWindowTitle("Marker Settings");
+    dlg.setMinimumWidth(340);
+
+    MarkerSettingsState temp = stateInOut;
+    auto* layout = new QVBoxLayout(&dlg);
+    layout->setSpacing(8);
+
+    auto* preview = new MarkerPreviewWidget(temp, &dlg);
+    layout->addWidget(preview);
+
+    const QString segBtnStyle =
+        "QPushButton { background: #F8FAFC; color: #0F172A; border: 1px solid #CBD5E1;"
+        "  border-radius: 7px; padding: 6px 8px; font-size: 12px; font-weight: 500; }"
+        "QPushButton:hover { background: #E2E8F0; }"
+        "QPushButton:checked { background: #1E293B; color: #FFFFFF; border-color: #1E293B; }";
+
+    // --- Mode: Free Marker vs Vectorial Marker ---
+    layout->addWidget(new QLabel("Mode:", &dlg));
+    auto* modeRow = new QHBoxLayout();
+    modeRow->setSpacing(6);
+    auto* modeGroup = new QButtonGroup(&dlg);
+    modeGroup->setExclusive(true);
+
+    auto* freeBtn = new QPushButton("Free Marker", &dlg);
+    freeBtn->setToolTip("Draw freely along any curved path");
+    auto* vecBtn = new QPushButton("Vectorial Marker", &dlg);
+    vecBtn->setToolTip("Draw crisp straight highlight lines (auto-snaps horizontal & vertical)");
+    for (auto* b : {freeBtn, vecBtn}) {
+        b->setCheckable(true);
+        b->setStyleSheet(segBtnStyle);
+        modeGroup->addButton(b);
+        modeRow->addWidget(b);
+    }
+    freeBtn->setChecked(temp.mode == MarkerMode::Free);
+    vecBtn->setChecked(temp.mode == MarkerMode::Vectorial);
+    QObject::connect(freeBtn, &QPushButton::clicked, &dlg, [&]() {
+        temp.mode = MarkerMode::Free;
+        preview->updateMarker(temp);
+    });
+    QObject::connect(vecBtn, &QPushButton::clicked, &dlg, [&]() {
+        temp.mode = MarkerMode::Vectorial;
+        preview->updateMarker(temp);
+    });
+    layout->addLayout(modeRow);
+
+    // --- Shape: Round / Chisel / Square ---
+    layout->addWidget(new QLabel("Tip Shape:", &dlg));
+    auto* shapeRow = new QHBoxLayout();
+    shapeRow->setSpacing(6);
+    auto* shapeGroup = new QButtonGroup(&dlg);
+    shapeGroup->setExclusive(true);
+
+    struct ShapeOpt { MarkerShape s; const char* label; };
+    const ShapeOpt shapeOpts[] = {
+        {MarkerShape::Round,  "Round"},
+        {MarkerShape::Chisel, "Chisel"},
+        {MarkerShape::Square, "Square"},
+    };
+    for (const auto& opt : shapeOpts) {
+        auto* b = new QPushButton(opt.label, &dlg);
+        b->setCheckable(true);
+        b->setChecked(temp.shape == opt.s);
+        b->setStyleSheet(segBtnStyle);
+        shapeGroup->addButton(b);
+        shapeRow->addWidget(b);
+        QObject::connect(b, &QPushButton::clicked, &dlg, [&, sh = opt.s]() {
+            temp.shape = sh;
+            preview->updateMarker(temp);
+        });
+    }
+    layout->addLayout(shapeRow);
+
+    // --- Color ---
+    layout->addWidget(new QLabel("Color:", &dlg));
+    auto* colorRow = new QHBoxLayout();
+    const QList<QColor> palette = {
+        QColor("#FACC15"), QColor("#4ADE80"), QColor("#F472B6"),
+        QColor("#38BDF8"), QColor("#FB923C"), QColor("#C084FC")
+    };
+    QList<QPushButton*> swatchBtns;
+    auto refreshDots = [&]() {
+        for (int i = 0; i < palette.size(); ++i) {
+            swatchBtns[i]->setIcon(Icons::makeColorDotIcon(palette[i], palette[i] == temp.color));
+        }
+    };
+    for (const QColor& c : palette) {
+        auto* b = new QPushButton(&dlg);
+        b->setFixedSize(30, 30);
+        b->setIconSize(QSize(26, 26));
+        b->setStyleSheet("QPushButton { background: transparent; border: none; padding: 0; }");
+        swatchBtns.append(b);
+        colorRow->addWidget(b);
+        QObject::connect(b, &QPushButton::clicked, &dlg, [&, c]() {
+            temp.color = c;
+            refreshDots();
+            preview->updateMarker(temp);
+        });
+    }
+    auto* customColBtn = new QPushButton("Custom…", &dlg);
+    colorRow->addWidget(customColBtn);
+    refreshDots();
+    layout->addLayout(colorRow);
+
+    QObject::connect(customColBtn, &QPushButton::clicked, &dlg, [&]() {
+        const QColor chosen = QColorDialog::getColor(temp.color, &dlg, "Choose Marker Color");
+        if (chosen.isValid()) {
+            temp.color = chosen;
+            refreshDots();
+            preview->updateMarker(temp);
+        }
+    });
+
+    // --- Size ---
+    layout->addWidget(new QLabel("Size:", &dlg));
+    auto* sliderRow = new QHBoxLayout();
+    auto* slider = new QSlider(Qt::Horizontal, &dlg);
+    slider->setRange(120, 1200);
+    slider->setValue(qRound(std::clamp(temp.widthMm, 1.2, 12.0) * 100.0));
+
+    auto* spin = new QDoubleSpinBox(&dlg);
+    spin->setRange(1.2, 12.0);
+    spin->setSingleStep(0.5);
+    spin->setDecimals(1);
+    spin->setSuffix(" mm");
+    spin->setValue(std::clamp(temp.widthMm, 1.2, 12.0));
+
+    sliderRow->addWidget(slider, 1);
+    sliderRow->addWidget(spin);
+    layout->addLayout(sliderRow);
+
+    QObject::connect(slider, &QSlider::valueChanged, &dlg, [&](int val) {
+        temp.widthMm = val / 100.0;
+        if (std::abs(spin->value() - temp.widthMm) > 0.01) {
+            spin->setValue(temp.widthMm);
+        }
+        preview->updateMarker(temp);
+    });
+    QObject::connect(spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dlg, [&](double val) {
+        temp.widthMm = val;
+        const int sv = qRound(val * 100.0);
+        if (slider->value() != sv) {
+            slider->setValue(sv);
+        }
+        preview->updateMarker(temp);
+    });
+
+    PenDialogResult result = PenDialogResult::Cancelled;
+    auto* btnRow = new QHBoxLayout();
+    auto* saveMarkerBtn = new QPushButton("+ Save Marker", &dlg);
+    auto* applyBtn = new QPushButton("Apply", &dlg);
+    applyBtn->setObjectName("primaryBtn");
+    btnRow->addWidget(saveMarkerBtn);
+    btnRow->addStretch(1);
+    btnRow->addWidget(applyBtn);
+    layout->addLayout(btnRow);
+
+    QObject::connect(saveMarkerBtn, &QPushButton::clicked, &dlg, [&]() {
+        result = PenDialogResult::SavedPreset;
+        dlg.accept();
+    });
+    QObject::connect(applyBtn, &QPushButton::clicked, &dlg, [&]() {
+        result = PenDialogResult::Applied;
+        dlg.accept();
+    });
+
+    dlg.adjustSize();
+    dlg.move(anchorNearButton(anchorBtn, dlg.size(), edge, parentWindow));
+    if (dlg.exec() == QDialog::Accepted && result != PenDialogResult::Cancelled) {
+        stateInOut = temp;
     } else {
         result = PenDialogResult::Cancelled;
     }

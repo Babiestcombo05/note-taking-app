@@ -23,8 +23,26 @@ public:
     void setPenColor(const QColor& color);
     qreal penWidthMm() const;
     void setPenWidthMm(qreal widthMm);
+    PenType penType() const;
+    void setPenType(PenType type);
+    qreal pressureSensitivity() const;
+    void setPressureSensitivity(qreal sensitivity);
+    qreal stabilization() const;
+    void setStabilization(qreal stabilization);
     QList<PenPreset> penPresets() const;
     void setPenPresets(const QList<PenPreset>& presets);
+
+    // Marker (Highlighter)
+    QColor markerColor() const;
+    void setMarkerColor(const QColor& color);
+    qreal markerWidthMm() const;
+    void setMarkerWidthMm(qreal widthMm);
+    MarkerShape markerShape() const;
+    void setMarkerShape(MarkerShape shape);
+    MarkerMode markerMode() const;
+    void setMarkerMode(MarkerMode mode);
+    QList<MarkerPreset> markerPresets() const;
+    void setMarkerPresets(const QList<MarkerPreset>& presets);
 
     // Eraser
     EraserMode eraserMode() const;

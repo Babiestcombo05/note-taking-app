@@ -24,7 +24,8 @@ void recomputeBounds(Stroke& stroke) {
 }
 
 QRectF paddedBoundsMm(const Stroke& stroke) {
-    const qreal pad = stroke.baseWidth * 0.75;
+    const qreal mult = (stroke.penType == PenType::Highlighter) ? 0.65 : 1.05;
+    const qreal pad = stroke.baseWidth * mult;
     return stroke.boundsMm.adjusted(-pad, -pad, pad, pad);
 }
 
@@ -121,6 +122,9 @@ bool splitStrokeByCircle(const Stroke& stroke, const QPointF& center,
     Stroke current;
     current.color = stroke.color;
     current.baseWidth = stroke.baseWidth;
+    current.penType = stroke.penType;
+    current.pressureSensitivity = stroke.pressureSensitivity;
+    current.markerShape = stroke.markerShape;
 
     auto flushFragment = [&]() {
         if (!current.points.empty()) {
@@ -129,6 +133,9 @@ bool splitStrokeByCircle(const Stroke& stroke, const QPointF& center,
             current = Stroke{};
             current.color = stroke.color;
             current.baseWidth = stroke.baseWidth;
+            current.penType = stroke.penType;
+            current.pressureSensitivity = stroke.pressureSensitivity;
+            current.markerShape = stroke.markerShape;
         }
     };
 
