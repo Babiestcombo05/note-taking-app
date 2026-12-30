@@ -8,7 +8,6 @@
 #include <QPainter>
 #include <QPen>
 #include <QPointingDevice>
-#include <QPushButton>
 #include <QResizeEvent>
 #include <QTabletEvent>
 #include <QTouchEvent>
@@ -23,7 +22,7 @@ constexpr qreal kMinZoom = 0.25;
 constexpr qreal kMaxZoom = 8.0;
 constexpr qint64 kPenPalmCooldownMs = 450;
 constexpr qreal kMaxFingerDiameterPx = 38.0;
-constexpr qreal kMaxCacheDimPx = 2600.0;
+constexpr qreal kMaxCacheDimPx = 4800.0;
 constexpr qreal kCacheOverscanFraction = 0.35;
 constexpr size_t kMaxUndoSteps = 40;
 constexpr qint64 kTapMaxDurationMs = 280;
@@ -57,28 +56,10 @@ Canvas::Canvas(QWidget* parent)
     setAutoFillBackground(false);
     setTabletTracking(true);
 
-    m_centerButton = new QPushButton("Back to Center", this);
-    m_centerButton->setFixedSize(118, 30);
-    m_centerButton->setCursor(Qt::PointingHandCursor);
-    m_centerButton->setFocusPolicy(Qt::NoFocus);
-    m_centerButton->setStyleSheet(
-        "QPushButton {"
-        "  background-color: rgba(37, 99, 235, 220);"
-        "  color: #FFFFFF;"
-        "  font-size: 12px;"
-        "  font-weight: 500;"
-        "  border: none;"
-        "  border-radius: 15px;"
-        "}"
-        "QPushButton:hover { background-color: rgba(29, 78, 216, 240); }");
-    m_centerButton->hide();
-    connect(m_centerButton, &QPushButton::clicked, this, &Canvas::goToCenter);
-
     m_sharpTimer.setSingleShot(true);
     m_sharpTimer.setInterval(120);
     connect(&m_sharpTimer, &QTimer::timeout, this, [this]() {
         m_isNavigating = false;
-        m_inkCacheDirty = true;
         update();
     });
 
@@ -89,14 +70,17 @@ Canvas::Canvas(QWidget* parent)
         update();
     });
 
-    m_inertiaTimer.setInterval(16);
+    m_inertiaTimer.setTimerType(Qt::PreciseTimer);
+    m_inertiaTimer.setInterval(8);
     connect(&m_inertiaTimer, &QTimer::timeout, this, [this]() {
         const qreal dtSec = std::clamp(m_inertiaClock.restart() / 1000.0, 0.001, 0.05);
 
         QPointF origin;
         qreal ppm = 1.0;
         computeView(origin, ppm);
-        m_panMm -= (m_panVelocityPxPerSec * dtSec) / ppm;
+        const QPointF stepMm = -(m_panVelocityPxPerSec * dtSec) / ppm;
+        m_panMm += stepMm;
+        m_lastPanDeltaMm = stepMm;
 
         const qreal beforeY = m_panMm.y();
         clampPan();
@@ -447,37 +431,7 @@ void Canvas::stopInertia(bool rebuildIfNeeded) {
     if (wasActive && rebuildIfNeeded) {
         m_sharpTimer.stop();
         m_isNavigating = false;
-        m_inkCacheDirty = true;
         update();
-    }
-}
-
-void Canvas::updateCenterButtonVisibility(const QPointF& origin, qreal ppm) {
-    if (!m_centerButton) {
-        return;
-    }
-    const bool isInfiniteLike =
-        (m_paperMode == PaperMode::Infinite || m_paperMode == PaperMode::HalfInfinite);
-    if (!isInfiniteLike) {
-        if (m_centerButton->isVisible()) {
-            m_centerButton->hide();
-        }
-        return;
-    }
-    const QPointF homeScreen = origin + homeWorldPoint() * ppm;
-    const bool offScreen =
-        (m_paperMode == PaperMode::HalfInfinite)
-            ? (homeScreen.x() < -40.0 || homeScreen.x() > width() + 40.0)
-            : !QRectF(rect()).adjusted(-40.0, -40.0, 40.0, 40.0).contains(homeScreen);
-
-    if (m_centerButton->isVisible() != offScreen) {
-        m_centerButton->setVisible(offScreen);
-    }
-    if (offScreen) {
-        const QPoint target(14, height() - m_centerButton->height() - 14);
-        if (m_centerButton->pos() != target) {
-            m_centerButton->move(target);
-        }
     }
 }
 
@@ -486,6 +440,7 @@ void Canvas::updateCenterButtonVisibility(const QPointF& origin, qreal ppm) {
 void Canvas::resetInkCache() {
     m_inkCache = QPixmap();
     m_inkCacheWorldMm = QRectF();
+    m_inkCacheContentMm = QRectF();
     m_inkCacheDirty = true;
 }
 
@@ -501,7 +456,32 @@ void Canvas::rebuildInkCache(const QPointF& origin, qreal ppm) {
     padX = std::min(padX, std::max(0.0, (maxLogicalW / ppm - visWorld.width()) * 0.5));
     padY = std::min(padY, std::max(0.0, (maxLogicalH / ppm - visWorld.height()) * 0.5));
 
-    const QRectF rawCacheWorld = visWorld.adjusted(-padX, -padY, padX, padY);
+    // Bias overscan 70% ahead in the active pan direction so continuous scrolling
+    // travels much farther before needing another cache rebuild.
+    qreal padLeft = padX;
+    qreal padRight = padX;
+    if (std::abs(m_lastPanDeltaMm.x()) > 1e-3) {
+        if (m_lastPanDeltaMm.x() > 0.0) {
+            padLeft = padX * 0.6;
+            padRight = padX * 1.4;
+        } else {
+            padLeft = padX * 1.4;
+            padRight = padX * 0.6;
+        }
+    }
+    qreal padTop = padY;
+    qreal padBottom = padY;
+    if (std::abs(m_lastPanDeltaMm.y()) > 1e-3) {
+        if (m_lastPanDeltaMm.y() > 0.0) {
+            padTop = padY * 0.6;
+            padBottom = padY * 1.4;
+        } else {
+            padTop = padY * 1.4;
+            padBottom = padY * 0.6;
+        }
+    }
+
+    const QRectF rawCacheWorld = visWorld.adjusted(-padLeft, -padTop, padRight, padBottom);
 
     // Snap cache origin to exact physical pixels -> ZERO sub-pixel shift on pen-up!
     const qreal cacheLeftLogical = std::floor((origin.x() + rawCacheWorld.left() * ppm) * dpr) / dpr;
@@ -513,6 +493,24 @@ void Canvas::rebuildInkCache(const QPointF& origin, qreal ppm) {
     const int hPx = std::max(1, static_cast<int>(std::ceil((rawCacheWorld.bottom() - alignedWorldTop) * ppm * dpr)));
     const QRectF cacheWorld(alignedWorldLeft, alignedWorldTop,
                             wPx / (ppm * dpr), hPx / (ppm * dpr));
+
+    // Check if any strokes actually fall inside the overscan region before clearing/allocating!
+    QRectF contentBounds;
+    for (const Stroke& stroke : m_strokes) {
+        const QRectF b = StrokeMath::paddedBoundsMm(stroke);
+        if (cacheWorld.intersects(b)) {
+            contentBounds = contentBounds.isEmpty() ? b : contentBounds.united(b);
+        }
+    }
+
+    if (contentBounds.isEmpty()) {
+        m_inkCache = QPixmap();
+        m_inkCacheWorldMm = cacheWorld;
+        m_inkCacheContentMm = QRectF();
+        m_inkCachePpm = ppm;
+        m_inkCacheDirty = false;
+        return;
+    }
 
     if (m_inkCache.size() != QSize(wPx, hPx) ||
         std::abs(m_inkCache.devicePixelRatio() - dpr) > 1e-4) {
@@ -536,13 +534,15 @@ void Canvas::rebuildInkCache(const QPointF& origin, qreal ppm) {
     }
 
     m_inkCacheWorldMm = cacheWorld;
+    m_inkCacheContentMm = contentBounds.intersected(cacheWorld);
     m_inkCachePpm = ppm;
     m_inkCacheDirty = false;
 }
 
 void Canvas::stampStrokeToCache(const Stroke& stroke) {
+    const QRectF bounds = StrokeMath::paddedBoundsMm(stroke);
     if (m_inkCacheDirty || m_isNavigating || m_inkCache.isNull() ||
-        !m_inkCacheWorldMm.contains(StrokeMath::paddedBoundsMm(stroke))) {
+        !m_inkCacheWorldMm.contains(bounds)) {
         m_inkCacheDirty = true;
         return;
     }
@@ -553,6 +553,9 @@ void Canvas::stampStrokeToCache(const Stroke& stroke) {
     CanvasRenderer::applyClipForPaperMode(painter, m_paperMode, cacheOrigin, m_inkCachePpm,
                                           m_pageWidthMm, m_pageHeightMm);
     CanvasRenderer::drawStroke(painter, stroke, cacheOrigin, m_inkCachePpm);
+    m_inkCacheContentMm = m_inkCacheContentMm.isEmpty()
+                              ? bounds.intersected(m_inkCacheWorldMm)
+                              : m_inkCacheContentMm.united(bounds).intersected(m_inkCacheWorldMm);
 }
 
 void Canvas::eraseRegionFromCache(const QRectF& erasedWorldMm) {
@@ -598,7 +601,6 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
     CanvasRenderer::drawPaperBackground(painter, rect(), m_paperMode, m_paperPattern,
                                         origin, ppm, m_zoom, m_pageWidthMm, m_pageHeightMm,
                                         homeWorldPoint());
-    updateCenterButtonVisibility(origin, ppm);
 
     const QRectF visWorld = visibleWorldRect(origin, ppm);
     const qreal dpr = devicePixelRatioF();
@@ -610,8 +612,8 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
     const bool sharpZoomMismatch = std::abs(zoomRatio - 1.0) > 0.01;
 
     const bool needRebuild =
-        m_inkCacheDirty || m_inkCache.isNull() || dprChanged ||
-        escapedCache || extremeZoomChange || (!m_isNavigating && sharpZoomMismatch);
+        m_inkCacheDirty || (m_inkCache.isNull() && !m_inkCacheContentMm.isEmpty()) ||
+        dprChanged || escapedCache || extremeZoomChange || (!m_isNavigating && sharpZoomMismatch);
 
     if (needRebuild && !m_strokes.empty()) {
         rebuildInkCache(origin, ppm);
@@ -620,26 +622,51 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
         m_inkCacheDirty = false;
     }
 
-    if (!m_strokes.empty() && !m_inkCache.isNull()) {
-        painter.save();
-        CanvasRenderer::applyClipForPaperMode(painter, m_paperMode, origin, ppm,
-                                              m_pageWidthMm, m_pageHeightMm);
-        const bool isUnscaled = std::abs(ppm - m_inkCachePpm) / std::max(1e-6, m_inkCachePpm) < 1e-4;
-        painter.setRenderHint(QPainter::Antialiasing, false);
-        if (isUnscaled) {
-            const QPointF dstLogical(
-                std::round((origin.x() + m_inkCacheWorldMm.left() * ppm) * dpr) / dpr,
-                std::round((origin.y() + m_inkCacheWorldMm.top() * ppm) * dpr) / dpr);
-            painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
-            painter.drawPixmap(dstLogical, m_inkCache);
-        } else {
-            const QRectF dstRect(
-                origin + m_inkCacheWorldMm.topLeft() * ppm,
-                QSizeF(m_inkCacheWorldMm.width() * ppm, m_inkCacheWorldMm.height() * ppm));
-            painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-            painter.drawPixmap(dstRect, m_inkCache, QRectF(m_inkCache.rect()));
+    if (!m_strokes.empty() && !m_inkCache.isNull() && !m_inkCacheContentMm.isEmpty()) {
+        const QRectF blitWorld = m_inkCacheContentMm.intersected(visWorld).intersected(m_inkCacheWorldMm);
+        if (!blitWorld.isEmpty()) {
+            painter.save();
+            CanvasRenderer::applyClipForPaperMode(painter, m_paperMode, origin, ppm,
+                                                  m_pageWidthMm, m_pageHeightMm);
+            const bool isUnscaled = std::abs(ppm - m_inkCachePpm) / std::max(1e-6, m_inkCachePpm) < 1e-4;
+            painter.setRenderHint(QPainter::Antialiasing, false);
+            if (isUnscaled) {
+                const QPointF cacheDstLogical(
+                    std::round((origin.x() + m_inkCacheWorldMm.left() * ppm) * dpr) / dpr,
+                    std::round((origin.y() + m_inkCacheWorldMm.top() * ppm) * dpr) / dpr);
+                const int sx0 = std::clamp(
+                    static_cast<int>(std::floor((blitWorld.left() - m_inkCacheWorldMm.left()) * ppm * dpr)) - 1,
+                    0, m_inkCache.width());
+                const int sy0 = std::clamp(
+                    static_cast<int>(std::floor((blitWorld.top() - m_inkCacheWorldMm.top()) * ppm * dpr)) - 1,
+                    0, m_inkCache.height());
+                const int sx1 = std::clamp(
+                    static_cast<int>(std::ceil((blitWorld.right() - m_inkCacheWorldMm.left()) * ppm * dpr)) + 1,
+                    sx0, m_inkCache.width());
+                const int sy1 = std::clamp(
+                    static_cast<int>(std::ceil((blitWorld.bottom() - m_inkCacheWorldMm.top()) * ppm * dpr)) + 1,
+                    sy0, m_inkCache.height());
+                if (sx1 > sx0 && sy1 > sy0) {
+                    const QPointF dstLogical(cacheDstLogical.x() + sx0 / dpr,
+                                             cacheDstLogical.y() + sy0 / dpr);
+                    painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
+                    painter.drawPixmap(dstLogical, m_inkCache, QRectF(sx0, sy0, sx1 - sx0, sy1 - sy0));
+                }
+            } else {
+                const qreal cacheScale = m_inkCachePpm * dpr;
+                const QRectF srcRect(
+                    (blitWorld.left() - m_inkCacheWorldMm.left()) * cacheScale,
+                    (blitWorld.top() - m_inkCacheWorldMm.top()) * cacheScale,
+                    blitWorld.width() * cacheScale,
+                    blitWorld.height() * cacheScale);
+                const QRectF dstRect(
+                    origin + blitWorld.topLeft() * ppm,
+                    QSizeF(blitWorld.width() * ppm, blitWorld.height() * ppm));
+                painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+                painter.drawPixmap(dstRect, m_inkCache, srcRect);
+            }
+            painter.restore();
         }
-        painter.restore();
     }
 
     if (m_isDrawing) {
@@ -772,7 +799,6 @@ void Canvas::beginStroke(const QPointF& worldPos, qreal pressure) {
     if (m_isNavigating) {
         m_sharpTimer.stop();
         m_isNavigating = false;
-        m_inkCacheDirty = true;
     }
 
     m_activeStroke = Stroke{};
@@ -1407,7 +1433,6 @@ void Canvas::tabletEvent(QTabletEvent* event) {
             m_isPenPanning = false;
             m_sharpTimer.stop();
             m_isNavigating = false;
-            m_inkCacheDirty = true;
             update();
         } else if (m_isErasing) {
             endErase();
@@ -1460,7 +1485,9 @@ void Canvas::mouseMoveEvent(QMouseEvent* event) {
         computeView(origin, ppm);
         const QPointF delta = event->position() - m_lastMousePanPos;
         m_lastMousePanPos = event->position();
-        m_panMm -= delta / ppm;
+        const QPointF stepMm = -delta / ppm;
+        m_panMm += stepMm;
+        m_lastPanDeltaMm = stepMm;
         clampPan();
         scheduleSharpRebuild();
         event->accept();
@@ -1485,7 +1512,6 @@ void Canvas::mouseReleaseEvent(QMouseEvent* event) {
         m_isMiddlePanning = false;
         m_sharpTimer.stop();
         m_isNavigating = false;
-        m_inkCacheDirty = true;
         update();
         event->accept();
     } else if ((event->button() == Qt::RightButton || event->button() == Qt::LeftButton) &&
@@ -1525,7 +1551,9 @@ void Canvas::wheelEvent(QWheelEvent* event) {
         deltaScreen = QPointF(event->angleDelta()) * 0.5;
     }
     if (!deltaScreen.isNull()) {
-        m_panMm -= deltaScreen / ppm;
+        const QPointF stepMm = -deltaScreen / ppm;
+        m_panMm += stepMm;
+        m_lastPanDeltaMm = stepMm;
         clampPan();
         scheduleSharpRebuild();
     }
@@ -1706,7 +1734,9 @@ bool Canvas::event(QEvent* e) {
                     QPointF origin;
                     qreal ppm = 1.0;
                     computeView(origin, ppm);
-                    m_panMm -= delta / ppm;
+                    const QPointF stepMm = -delta / ppm;
+                    m_panMm += stepMm;
+                    m_lastPanDeltaMm = stepMm;
                     clampPan();
                     const QPointF instVel = delta / dtSec;
                     m_panVelocityPxPerSec = 0.6 * m_panVelocityPxPerSec + 0.4 * instVel;
@@ -1764,7 +1794,6 @@ bool Canvas::event(QEvent* e) {
             if (m_isNavigating) {
                 m_sharpTimer.stop();
                 m_isNavigating = false;
-                m_inkCacheDirty = true;
                 update();
             }
         }

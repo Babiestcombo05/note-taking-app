@@ -19,6 +19,16 @@
 
 #include <cmath>
 
+#ifdef Q_OS_WIN
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace {
 constexpr int kEdgeMargin = 14;
 constexpr int kDrawerTopPx = 58;
@@ -199,6 +209,27 @@ void MainWindow::buildCornerButtons() {
     connect(m_fullscreenBtn, &QPushButton::clicked, this, [this]() {
         setFullScreenMode(!isFullScreen());
     });
+
+    // Always-visible bottom-left Center pill (sibling of Canvas -> zero stray dots).
+    m_centerBtn = new QPushButton("Center", m_workspace);
+    m_centerBtn->setFixedSize(78, 32);
+    m_centerBtn->setCursor(Qt::PointingHandCursor);
+    m_centerBtn->setFocusPolicy(Qt::NoFocus);
+    m_centerBtn->setToolTip(
+        "Return to center (Ctrl+Home)\n"
+        "• Infinite (↓ ← →): recenters left/right only\n"
+        "• Infinite / A4 / Custom: recenters all directions");
+    m_centerBtn->setStyleSheet(
+        "QPushButton {"
+        "  background-color: rgba(37, 99, 235, 220);"
+        "  color: #FFFFFF;"
+        "  font-size: 12px;"
+        "  font-weight: 600;"
+        "  border: none;"
+        "  border-radius: 16px;"
+        "}"
+        "QPushButton:hover { background-color: rgba(29, 78, 216, 240); }");
+    connect(m_centerBtn, &QPushButton::clicked, m_canvas, &Canvas::goToCenter);
 }
 
 void MainWindow::buildPenStrip() {
@@ -309,6 +340,9 @@ void MainWindow::repositionOverlays() {
     m_fullscreenBtn->raise();
     m_gearBtn->raise();
 
+    m_centerBtn->move(kEdgeMargin, ch - m_centerBtn->height() - kEdgeMargin);
+    m_centerBtn->raise();
+
     // Keep Settings drawer sized cleanly right below the top-right buttons.
     if (m_settingsDrawer) {
         const int maxDrawerH = std::max(120, ch - kDrawerTopPx - kDrawerBottomMargin);
@@ -358,12 +392,51 @@ void MainWindow::setDrawerOpen(bool open) {
 
 void MainWindow::setFullScreenMode(bool full) {
     if (full) {
+        if (isMaximized()) {
+            showNormal();
+        }
+        setWindowState((windowState() & ~Qt::WindowMaximized) | Qt::WindowFullScreen);
         showFullScreen();
+
+#ifdef Q_OS_WIN
+        if (HWND hwnd = reinterpret_cast<HWND>(winId())) {
+            LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            style &= ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+
+            HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(mon, &mi)) {
+                SetWindowPos(hwnd, nullptr,
+                             mi.rcMonitor.left, mi.rcMonitor.top,
+                             mi.rcMonitor.right - mi.rcMonitor.left,
+                             mi.rcMonitor.bottom - mi.rcMonitor.top,
+                             SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+            } else {
+                SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+            }
+        }
+#endif
+        raise();
+        activateWindow();
     } else {
+#ifdef Q_OS_WIN
+        if (HWND hwnd = reinterpret_cast<HWND>(winId())) {
+            LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            style |= (WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+        }
+#endif
+        setWindowState(windowState() & ~Qt::WindowFullScreen);
         showNormal();
     }
     m_fullscreenBtn->setIcon(Icons::makeFullscreenIcon(full));
     m_fullscreenBtn->setToolTip(full ? "Exit Full Screen (F11 / Esc)" : "Enter Full Screen (F11)");
+    repositionOverlays();
 }
 
 void MainWindow::openPenPopup() {

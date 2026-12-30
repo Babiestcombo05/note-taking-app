@@ -58,6 +58,7 @@ private:
 
     QPushButton* m_gearBtn = nullptr;
     QPushButton* m_fullscreenBtn = nullptr;
+    QPushButton* m_centerBtn = nullptr;
 
     SettingsDrawer* m_settingsDrawer = nullptr;
     QPropertyAnimation* m_drawerAnim = nullptr;

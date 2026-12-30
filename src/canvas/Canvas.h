@@ -13,8 +13,6 @@
 
 #include <vector>
 
-class QPushButton;
-
 // Interactive drawing surface:
 //   - Camera & gestures (1-finger inertial pan, 2-finger pinch, 2/3-finger tap undo/redo)
 //   - Pixel-locked overscanned HiDPI ink cache (rendering delegated to CanvasRenderer)
@@ -84,7 +82,6 @@ private:
     void zoomAround(const QPointF& anchorScreen, qreal factor);
     void scheduleSharpRebuild();
     void stopInertia(bool rebuildIfNeeded = false);
-    void updateCenterButtonVisibility(const QPointF& origin, qreal ppm);
 
     // Offscreen ink cache management.
     void rebuildInkCache(const QPointF& origin, qreal ppm);
@@ -203,14 +200,14 @@ private:
     // Pixel-locked overscanned transparent HiDPI ink cache.
     QPixmap m_inkCache;
     QRectF m_inkCacheWorldMm;
+    QRectF m_inkCacheContentMm; // Tight union bounds of strokes actually painted in m_inkCache
     qreal m_inkCachePpm = 1.0;
     bool m_inkCacheDirty = true;
+    QPointF m_lastPanDeltaMm;
 
     bool m_isNavigating = false;
     QTimer m_sharpTimer;
 
     QString m_toastText;
     QTimer m_toastTimer;
-
-    QPushButton* m_centerButton = nullptr;
 };

@@ -3,11 +3,67 @@
 #include <QLineF>
 #include <QPainter>
 #include <QPen>
+#include <QPixmap>
 #include <QPolygonF>
 #include <QVector>
 
 #include <algorithm>
 #include <cmath>
+
+namespace {
+// Cached 1-row crisp antialiased HiDPI dot strip so Dotted paper blits ~50 strips
+// per frame instead of rasterizing 5,000+ antialiased circles on CPU every frame!
+struct DotRowCache {
+    QPixmap strip;
+    qreal stepPx = 0.0;
+    qreal radiusPx = 0.0;
+    qreal dpr = 0.0;
+    int widthLogical = 0;
+    qreal padLogical = 0.0;
+    qreal centerYLogical = 0.0;
+};
+
+const DotRowCache& getDotRowStrip(int neededWidthLogical, qreal stepPx,
+                                  qreal radiusPx, qreal dpr) {
+    static DotRowCache cache;
+    const bool valid =
+        !cache.strip.isNull() &&
+        cache.widthLogical >= neededWidthLogical &&
+        std::abs(cache.stepPx - stepPx) < 1e-4 &&
+        std::abs(cache.radiusPx - radiusPx) < 1e-4 &&
+        std::abs(cache.dpr - dpr) < 1e-4;
+    if (valid) {
+        return cache;
+    }
+
+    const int allocWidth = std::max(neededWidthLogical, static_cast<int>(std::ceil(neededWidthLogical * 1.15)));
+    const qreal pad = std::ceil(radiusPx + 2.0);
+    const qreal hLogical = std::ceil(2.0 * pad);
+    const int wPhys = std::max(1, static_cast<int>(std::ceil((allocWidth + 2.0 * pad) * dpr)));
+    const int hPhys = std::max(1, static_cast<int>(std::ceil(hLogical * dpr)));
+
+    cache.strip = QPixmap(wPhys, hPhys);
+    cache.strip.setDevicePixelRatio(dpr);
+    cache.strip.fill(Qt::transparent);
+
+    QPainter p(&cache.strip);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor("#B8C4D4"));
+    const qreal cy = hLogical * 0.5;
+    for (qreal x = 0.0; x <= allocWidth + stepPx; x += stepPx) {
+        p.drawEllipse(QPointF(pad + x, cy), radiusPx, radiusPx);
+    }
+
+    cache.stepPx = stepPx;
+    cache.radiusPx = radiusPx;
+    cache.dpr = dpr;
+    cache.widthLogical = allocWidth;
+    cache.padLogical = pad;
+    cache.centerYLogical = cy;
+    return cache;
+}
+} // namespace
 
 namespace CanvasRenderer {
 
@@ -44,7 +100,8 @@ void drawPattern(QPainter& painter, PaperMode mode, PaperPattern pattern,
         const qreal maxY = drawMarginLine ? std::min(pageHeightMm - 10.0, regionMm.bottom())
                                           : regionMm.bottom();
 
-        QVector<QLineF> lines;
+        static QVector<QLineF> lines;
+        lines.clear();
         lines.reserve(static_cast<int>(std::max(0.0, (maxY - minY) / stepMm)) + 2);
         for (qreal yMm = minY; yMm <= maxY; yMm += stepMm) {
             const qreal yPx = origin.y() + yMm * ppm;
@@ -75,7 +132,8 @@ void drawPattern(QPainter& painter, PaperMode mode, PaperPattern pattern,
 
         const int estX = static_cast<int>(std::max(0.0, (regionMm.right() - adjStartX) / effectiveStep)) + 2;
         const int estY = static_cast<int>(std::max(0.0, (regionMm.bottom() - adjStartY) / effectiveStep)) + 2;
-        QVector<QLineF> lines;
+        static QVector<QLineF> lines;
+        lines.clear();
         lines.reserve(estX + estY);
 
         for (qreal xMm = adjStartX; xMm <= regionMm.right(); xMm += effectiveStep) {
@@ -98,25 +156,34 @@ void drawPattern(QPainter& painter, PaperMode mode, PaperPattern pattern,
     case PaperPattern::Dotted: {
         constexpr qreal stepMm = 5.0;
         const qreal effectiveStep = (stepMm * ppm < 8.0) ? (stepMm * 2.0) : stepMm;
+        const qreal stepPx = effectiveStep * ppm;
         const qreal startX = std::floor(regionMm.left() / effectiveStep) * effectiveStep;
         const qreal startY = std::floor(regionMm.top() / effectiveStep) * effectiveStep;
         const qreal radiusPx = std::clamp(0.32 * ppm, 1.0, 2.8);
 
-        const int estX = static_cast<int>(std::max(0.0, (regionMm.right() - startX) / effectiveStep)) + 2;
-        const int estY = static_cast<int>(std::max(0.0, (regionMm.bottom() - startY) / effectiveStep)) + 2;
-        QVector<QPointF> dots;
-        dots.reserve(estX * estY);
+        const qreal firstXPx = origin.x() + startX * ppm;
+        const qreal spanPx = std::max(0.0, rightPx - firstXPx);
+        const int neededW = static_cast<int>(std::ceil(spanPx)) + 2;
+        const qreal dpr = painter.device() ? painter.device()->devicePixelRatioF() : 1.0;
 
+        const DotRowCache& row = getDotRowStrip(neededW, stepPx, radiusPx, dpr);
+        const qreal drawWLogical = std::min<qreal>(spanPx + 2.0 * row.padLogical,
+                                                   row.strip.width() / dpr);
+        const QRectF srcRect(0.0, 0.0, drawWLogical * dpr, row.strip.height());
+
+        const bool prevAA = painter.testRenderHint(QPainter::Antialiasing);
+        const bool prevSmooth = painter.testRenderHint(QPainter::SmoothPixmapTransform);
+        painter.setRenderHint(QPainter::Antialiasing, false);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
+
+        const qreal drawX = firstXPx - row.padLogical;
         for (qreal yMm = startY; yMm <= regionMm.bottom(); yMm += effectiveStep) {
-            const qreal yPx = origin.y() + yMm * ppm;
-            for (qreal xMm = startX; xMm <= regionMm.right(); xMm += effectiveStep) {
-                const qreal xPx = origin.x() + xMm * ppm;
-                dots.append(QPointF(xPx, yPx));
-            }
+            const qreal drawY = origin.y() + yMm * ppm - row.centerYLogical;
+            painter.drawPixmap(QPointF(drawX, drawY), row.strip, srcRect);
         }
 
-        painter.setPen(QPen(QColor("#B8C4D4"), radiusPx * 2.0, Qt::SolidLine, Qt::RoundCap));
-        painter.drawPoints(dots);
+        painter.setRenderHint(QPainter::Antialiasing, prevAA);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, prevSmooth);
         break;
     }
 
