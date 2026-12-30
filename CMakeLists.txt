@@ -6,26 +6,49 @@ project(NoteApp VERSION 0.1 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Export compile_commands.json so editors/IntelliSense know where Qt headers live
+# Export compile_commands.json so editors/IntelliSense find Qt & src headers
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# Automatically run Qt's Meta-Object Compiler (needed later for signals & slots)
+# Automatically run Qt's Meta-Object Compiler (for signals & slots)
 set(CMAKE_AUTOMOC ON)
 
-# Find Qt 6 (for Step 1 we only need Widgets; we will add Pdf/Multimedia later)
+# Find Qt 6 modules
 find_package(Qt6 REQUIRED COMPONENTS Widgets)
 
-# Define our executable from our source files
+# Modular source layout
 add_executable(NoteApp
     src/main.cpp
-    src/Canvas.h
-    src/Canvas.cpp
+
+    # Core data, math & preferences
+    src/core/Types.h
+    src/core/StrokeMath.h
+    src/core/StrokeMath.cpp
+    src/core/AppSettings.h
+    src/core/AppSettings.cpp
+
+    # Drawing surface & rendering
+    src/canvas/CanvasRenderer.h
+    src/canvas/CanvasRenderer.cpp
+    src/canvas/Canvas.h
+    src/canvas/Canvas.cpp
+
+    # User interface
+    src/ui/Icons.h
+    src/ui/Icons.cpp
+    src/ui/ToolDialogs.h
+    src/ui/ToolDialogs.cpp
+    src/ui/SettingsDrawer.h
+    src/ui/SettingsDrawer.cpp
+    src/ui/MainWindow.h
+    src/ui/MainWindow.cpp
 )
 
-# Link our executable against Qt6 Widgets
+# Allow clean includes like #include "core/Types.h" and #include "ui/MainWindow.h"
+target_include_directories(NoteApp PRIVATE src)
+
 target_link_libraries(NoteApp PRIVATE Qt6::Widgets)
 
-# Hide the background console window on Windows when launching the GUI app
+# Hide background console window on Windows
 set_target_properties(NoteApp PROPERTIES
     WIN32_EXECUTABLE ON
 )

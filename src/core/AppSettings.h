@@ -1,0 +1,48 @@
+#pragma once
+
+#include "core/Types.h"
+
+#include <QColor>
+#include <QList>
+#include <QSettings>
+#include <QString>
+
+// Typed wrapper around QSettings so preference keys live in one single place.
+class AppSettings {
+public:
+    AppSettings();
+
+    // View / Zoom
+    qreal savedZoom() const;
+    void setSavedZoom(qreal zoom);
+    bool zoomLocked() const;
+    void setZoomLocked(bool locked);
+
+    // Pen
+    QColor penColor() const;
+    void setPenColor(const QColor& color);
+    qreal penWidthMm() const;
+    void setPenWidthMm(qreal widthMm);
+    QList<PenPreset> penPresets() const;
+    void setPenPresets(const QList<PenPreset>& presets);
+
+    // Eraser
+    EraserMode eraserMode() const;
+    void setEraserMode(EraserMode mode);
+    qreal eraserRadiusMm() const;
+    void setEraserRadiusMm(qreal radiusMm);
+
+    // Toolbar layout
+    BarEdge barEdge() const;
+    void setBarEdge(BarEdge edge);
+
+    // Stylus buttons (brand-agnostic)
+    bool stylusToggleMode() const;
+    void setStylusToggleMode(bool toggle);
+    PenButtonBinding stylusBinding(int slot, int defaultCode, PenButtonAction defaultAction) const;
+    void setStylusCode(int slot, int code);
+    void setStylusAction(int slot, PenButtonAction action);
+
+private:
+    mutable QSettings m_settings;
+};

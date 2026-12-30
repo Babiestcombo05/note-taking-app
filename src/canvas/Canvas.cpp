@@ -1,16 +1,14 @@
-#include "Canvas.h"
+#include "canvas/Canvas.h"
+#include "canvas/CanvasRenderer.h"
+#include "core/StrokeMath.h"
 
-#include <QColor>
 #include <QEvent>
-#include <QIcon>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPen>
 #include <QPointingDevice>
-#include <QPolygonF>
 #include <QPushButton>
-#include <QRectF>
 #include <QResizeEvent>
 #include <QTabletEvent>
 #include <QTouchEvent>
@@ -23,7 +21,6 @@
 namespace {
 constexpr qreal kMinZoom = 0.25;
 constexpr qreal kMaxZoom = 8.0;
-constexpr qreal kTopMarginPx = 28.0;
 constexpr qint64 kPenPalmCooldownMs = 450;
 constexpr qreal kMaxFingerDiameterPx = 38.0;
 constexpr qreal kMaxCacheDimPx = 2600.0;
@@ -32,7 +29,6 @@ constexpr size_t kMaxUndoSteps = 40;
 constexpr qint64 kTapMaxDurationMs = 280;
 constexpr qreal kTapMaxMovePx = 18.0;
 
-// Inertial scrolling tuning constants.
 constexpr qreal kMinFlickSpeedPxPerSec = 90.0;
 constexpr qreal kStopSpeedPxPerSec = 18.0;
 constexpr qreal kInertiaFriction = 5.0;
@@ -50,72 +46,6 @@ bool looksLikePalm(const QEventPoint& pt) {
     const QSizeF diam = pt.ellipseDiameters();
     return (diam.width() > kMaxFingerDiameterPx) || (diam.height() > kMaxFingerDiameterPx);
 }
-
-qreal distancePointToSegment(const QPointF& p, const QPointF& a, const QPointF& b) {
-    const QPointF ab = b - a;
-    const qreal lenSq = ab.x() * ab.x() + ab.y() * ab.y();
-    if (lenSq <= 1e-9) {
-        return std::hypot(p.x() - a.x(), p.y() - a.y());
-    }
-    const QPointF ap = p - a;
-    const qreal t = std::clamp((ap.x() * ab.x() + ap.y() * ab.y()) / lenSq, 0.0, 1.0);
-    const QPointF closest = a + ab * t;
-    return std::hypot(p.x() - closest.x(), p.y() - closest.y());
-}
-
-void expandBounds(QRectF& bounds, const QPointF& pt, bool isFirstPoint) {
-    if (isFirstPoint) {
-        bounds = QRectF(pt, pt);
-        return;
-    }
-    const qreal left = std::min(bounds.left(), pt.x());
-    const qreal right = std::max(bounds.right(), pt.x());
-    const qreal top = std::min(bounds.top(), pt.y());
-    const qreal bottom = std::max(bounds.bottom(), pt.y());
-    bounds = QRectF(QPointF(left, top), QPointF(right, bottom));
-}
-
-void recomputeBounds(Stroke& stroke) {
-    for (size_t i = 0; i < stroke.points.size(); ++i) {
-        expandBounds(stroke.boundsMm, stroke.points[i].pos, i == 0);
-    }
-}
-
-StrokePoint lerpStrokePoint(const StrokePoint& a, const StrokePoint& b, qreal t) {
-    return StrokePoint{a.pos + (b.pos - a.pos) * t,
-                       a.pressure + (b.pressure - a.pressure) * t};
-}
-
-// Solves exact intersection parameter(s) t in [0, 1] where segment a->b meets
-// the circle (center, radius). Returns true if the segment enters/crosses it.
-bool segmentCircleIntersections(const QPointF& a, const QPointF& b,
-                                const QPointF& center, qreal radius,
-                                qreal& t1, qreal& t2) {
-    const QPointF d = b - a;
-    const QPointF f = a - center;
-    const qreal A = d.x() * d.x() + d.y() * d.y();
-    if (A <= 1e-12) {
-        return false;
-    }
-    const qreal B = 2.0 * (f.x() * d.x() + f.y() * d.y());
-    const qreal C = f.x() * f.x() + f.y() * f.y() - radius * radius;
-    const qreal disc = B * B - 4.0 * A * C;
-    if (disc <= 0.0) {
-        return false;
-    }
-    const qreal sqrtDisc = std::sqrt(disc);
-    t1 = (-B - sqrtDisc) / (2.0 * A);
-    t2 = (-B + sqrtDisc) / (2.0 * A);
-    return true;
-}
-
-QRectF paddedBoundsMm(const Stroke& stroke) {
-    const qreal pad = stroke.baseWidth * 0.75;
-    return stroke.boundsMm.adjusted(-pad, -pad, pad, pad);
-}
-
-// Exact top-right gear & fullscreen icons now live in main.cpp as siblings of Canvas
-// so they are 100% clickable by stylus without ever drawing dots underneath!
 } // namespace
 
 Canvas::Canvas(QWidget* parent)
@@ -123,29 +53,24 @@ Canvas::Canvas(QWidget* parent)
     setMinimumSize(400, 300);
     setFocusPolicy(Qt::StrongFocus);
     setAttribute(Qt::WA_AcceptTouchEvents, true);
-    // Canvas always paints 100% of its pixels every frame, so tell Qt not to
-    // erase the background first (eliminates white/gray flashing squares on resize).
     setAttribute(Qt::WA_OpaquePaintEvent, true);
     setAutoFillBackground(false);
     setTabletTracking(true);
 
-    // Floating bottom-left pill that appears when roaming away from center.
     m_centerButton = new QPushButton("Back to Center", this);
     m_centerButton->setFixedSize(118, 30);
     m_centerButton->setCursor(Qt::PointingHandCursor);
     m_centerButton->setFocusPolicy(Qt::NoFocus);
     m_centerButton->setStyleSheet(
         "QPushButton {"
-        "  background-color: rgba(37, 99, 235, 210);"
+        "  background-color: rgba(37, 99, 235, 220);"
         "  color: #FFFFFF;"
         "  font-size: 12px;"
         "  font-weight: 500;"
         "  border: none;"
         "  border-radius: 15px;"
         "}"
-        "QPushButton:hover {"
-        "  background-color: rgba(29, 78, 216, 235);"
-        "}");
+        "QPushButton:hover { background-color: rgba(29, 78, 216, 240); }");
     m_centerButton->hide();
     connect(m_centerButton, &QPushButton::clicked, this, &Canvas::goToCenter);
 
@@ -176,14 +101,11 @@ Canvas::Canvas(QWidget* parent)
         const qreal beforeY = m_panMm.y();
         clampPan();
         if (m_paperMode == PaperMode::HalfInfinite && m_panMm.y() != beforeY) {
-            // Stop vertical bounce cleanly when hitting the top ceiling (y = 0).
             m_panVelocityPxPerSec.setY(0.0);
         }
 
         m_panVelocityPxPerSec *= std::exp(-kInertiaFriction * dtSec);
-
-        const qreal speed = std::hypot(m_panVelocityPxPerSec.x(), m_panVelocityPxPerSec.y());
-        if (speed < kStopSpeedPxPerSec) {
+        if (std::hypot(m_panVelocityPxPerSec.x(), m_panVelocityPxPerSec.y()) < kStopSpeedPxPerSec) {
             stopInertia(true);
             return;
         }
@@ -191,7 +113,7 @@ Canvas::Canvas(QWidget* parent)
     });
 }
 
-// --- Public toolbar slots ---
+// --- Public slots ---
 
 void Canvas::setToolMode(ToolMode mode) {
     if (m_toolMode == mode) {
@@ -246,9 +168,7 @@ void Canvas::setPaperMode(PaperMode mode) {
         m_pageWidthMm = 210.0;
         m_pageHeightMm = 297.0;
     }
-    m_inkCache = QPixmap();
-    m_inkCacheWorldMm = QRectF();
-    m_inkCacheDirty = true;
+    resetInkCache();
     stopInertia(false);
     m_sharpTimer.stop();
     m_isNavigating = false;
@@ -267,9 +187,7 @@ void Canvas::setCustomPageSizeMm(qreal widthMm, qreal heightMm) {
     m_pageWidthMm = std::clamp(widthMm, 50.0, 1000.0);
     m_pageHeightMm = std::clamp(heightMm, 50.0, 1000.0);
     m_paperMode = PaperMode::Custom;
-    m_inkCache = QPixmap();
-    m_inkCacheWorldMm = QRectF();
-    m_inkCacheDirty = true;
+    resetInkCache();
     goToCenter();
 }
 
@@ -311,6 +229,37 @@ void Canvas::setPenButtonToggleMode(bool toggle) {
 void Canvas::startDetectPenButton(int slot) {
     m_detectingSlot = (slot == 1 || slot == 2) ? slot : 0;
 }
+
+void Canvas::goToCenter() {
+    stopInertia(false);
+    m_sharpTimer.stop();
+    m_isNavigating = false;
+
+    if (m_paperMode == PaperMode::HalfInfinite) {
+        m_panMm.setX(0.0); // Horizontal recenter only; keeps vertical scroll position!
+    } else {
+        m_panMm = QPointF(0.0, 0.0);
+    }
+    m_inkCacheDirty = true;
+    update();
+}
+
+void Canvas::resetView() {
+    stopInertia(false);
+    m_sharpTimer.stop();
+    m_isNavigating = false;
+
+    if (!m_zoomLocked) {
+        const qreal oldZoom = m_zoom;
+        m_zoom = 1.0;
+        if (std::abs(oldZoom - m_zoom) > 1e-6) {
+            emit zoomChanged(m_zoom);
+        }
+    }
+    goToCenter();
+}
+
+// --- Undo / Redo ---
 
 void Canvas::pushAddStrokeUndo() {
     UndoEntry e;
@@ -354,10 +303,9 @@ void Canvas::undo() {
     if (entry.kind == UndoEntry::Kind::AddStroke && !m_strokes.empty()) {
         Stroke removed = std::move(m_strokes.back());
         m_strokes.pop_back();
-        const QRectF box = paddedBoundsMm(removed).adjusted(-1.5, -1.5, 1.5, 1.5);
+        const QRectF box = StrokeMath::paddedBoundsMm(removed).adjusted(-1.5, -1.5, 1.5, 1.5);
         if (m_strokes.empty()) {
-            m_inkCache = QPixmap();
-            m_inkCacheWorldMm = QRectF();
+            resetInkCache();
             m_inkCacheDirty = false;
         } else {
             eraseRegionFromCache(box);
@@ -372,9 +320,7 @@ void Canvas::undo() {
         redoEntry.snapshot = std::move(m_strokes);
         m_redoStack.push_back(std::move(redoEntry));
         m_strokes = std::move(entry.snapshot);
-        m_inkCache = QPixmap();
-        m_inkCacheWorldMm = QRectF();
-        m_inkCacheDirty = true;
+        resetInkCache();
     }
     showToast("Undo");
 }
@@ -403,44 +349,9 @@ void Canvas::redo() {
         undoEntry.snapshot = std::move(m_strokes);
         m_undoStack.push_back(std::move(undoEntry));
         m_strokes = std::move(entry.snapshot);
-        m_inkCache = QPixmap();
-        m_inkCacheWorldMm = QRectF();
-        m_inkCacheDirty = true;
+        resetInkCache();
     }
     showToast("Redo");
-}
-
-void Canvas::goToCenter() {
-    stopInertia(false);
-    m_sharpTimer.stop();
-    m_isNavigating = false;
-
-    if (m_paperMode == PaperMode::HalfInfinite) {
-        // Recenter ONLY horizontally (left-right); keep your vertical scroll position!
-        m_panMm.setX(0.0);
-    } else {
-        // Infinite / A4 / Custom: recenter in every direction.
-        m_panMm = QPointF(0.0, 0.0);
-    }
-
-    m_inkCacheDirty = true;
-    update();
-}
-
-void Canvas::resetView() {
-    stopInertia(false);
-    m_sharpTimer.stop();
-    m_isNavigating = false;
-
-    // Respect zoom lock: if locked, only recenter without changing your favorite zoom!
-    if (!m_zoomLocked) {
-        const qreal oldZoom = m_zoom;
-        m_zoom = 1.0;
-        if (std::abs(oldZoom - m_zoom) > 1e-6) {
-            emit zoomChanged(m_zoom);
-        }
-    }
-    goToCenter();
 }
 
 // --- Camera & coordinates ---
@@ -465,15 +376,16 @@ QRectF Canvas::visibleWorldRect(const QPointF& origin, qreal ppm) const {
 }
 
 QPointF Canvas::homeWorldPoint() const {
-    if (m_paperMode == PaperMode::HalfInfinite) {
-        return QPointF(m_pageWidthMm * 0.5, 0.0);
-    }
-    return QPointF(m_pageWidthMm * 0.5, m_pageHeightMm * 0.5);
+    return (m_paperMode == PaperMode::HalfInfinite)
+               ? QPointF(m_pageWidthMm * 0.5, 0.0)
+               : QPointF(m_pageWidthMm * 0.5, m_pageHeightMm * 0.5);
 }
 
 qreal Canvas::halfInfiniteMinPanY(qreal ppm) const {
-    // Prevents scrolling up past y = 0 (keeps top edge at or above kTopMarginPx).
-    return (height() * 0.5 - kTopMarginPx) / ppm - m_pageHeightMm * 0.5;
+    // Allow 3 ruled lines (24 mm) of clean white paper breathing room above y = 0,
+    // so at the top scroll limit origin.y() sits at +24 mm down from the top edge.
+    constexpr qreal kTopHeadroomMm = 24.0;
+    return (height() * 0.5) / ppm - (m_pageHeightMm * 0.5 + kTopHeadroomMm);
 }
 
 void Canvas::clampPan() {
@@ -499,7 +411,6 @@ void Canvas::zoomAround(const QPointF& anchorScreen, qreal factor) {
     if (m_zoomLocked) {
         return;
     }
-
     const qreal newZoom = std::clamp(m_zoom * factor, kMinZoom, kMaxZoom);
     if (std::abs(newZoom - m_zoom) < 1e-6) {
         return;
@@ -548,19 +459,17 @@ void Canvas::updateCenterButtonVisibility(const QPointF& origin, qreal ppm) {
     const bool isInfiniteLike =
         (m_paperMode == PaperMode::Infinite || m_paperMode == PaperMode::HalfInfinite);
     if (!isInfiniteLike) {
-        m_centerButton->hide();
+        if (m_centerButton->isVisible()) {
+            m_centerButton->hide();
+        }
         return;
     }
     const QPointF homeScreen = origin + homeWorldPoint() * ppm;
-    bool offScreen = false;
-    if (m_paperMode == PaperMode::HalfInfinite) {
-        // Show only when roamed away left/right from the horizontal center!
-        offScreen = (homeScreen.x() < -40.0 || homeScreen.x() > width() + 40.0);
-    } else {
-        // Infinite: show when center crosshair leaves screen in ANY direction.
-        const QRectF safeZone = QRectF(rect()).adjusted(-40.0, -40.0, 40.0, 40.0);
-        offScreen = !safeZone.contains(homeScreen);
-    }
+    const bool offScreen =
+        (m_paperMode == PaperMode::HalfInfinite)
+            ? (homeScreen.x() < -40.0 || homeScreen.x() > width() + 40.0)
+            : !QRectF(rect()).adjusted(-40.0, -40.0, 40.0, 40.0).contains(homeScreen);
+
     if (m_centerButton->isVisible() != offScreen) {
         m_centerButton->setVisible(offScreen);
     }
@@ -572,290 +481,36 @@ void Canvas::updateCenterButtonVisibility(const QPointF& origin, qreal ppm) {
     }
 }
 
-void Canvas::applyClipForPaperMode(QPainter& painter, const QPointF& origin, qreal ppm) const {
-    if (m_paperMode == PaperMode::A4 || m_paperMode == PaperMode::Custom) {
-        painter.setClipRect(QRectF(origin.x(), origin.y(),
-                                   m_pageWidthMm * ppm, m_pageHeightMm * ppm));
-    } else if (m_paperMode == PaperMode::HalfInfinite) {
-        // Clip only the top boundary (y >= 0); completely free left, right, and down!
-        const qreal topPx = origin.y();
-        painter.setClipRect(QRectF(-1e6, topPx, 2e6, 2e6));
-    }
-}
+// --- Offscreen pixel-locked ink cache ---
 
-// --- Paper & pattern rendering ---
-
-void Canvas::drawPattern(QPainter& painter, const QPointF& origin, qreal ppm,
-                         const QRectF& regionMm, bool drawMarginLine) const {
-    if (m_paperPattern == PaperPattern::Blank || regionMm.isEmpty()) {
-        return;
-    }
-
-    const qreal leftPx = origin.x() + regionMm.left() * ppm;
-    const qreal rightPx = origin.x() + regionMm.right() * ppm;
-    const qreal topPx = origin.y() + regionMm.top() * ppm;
-    const qreal bottomPx = origin.y() + regionMm.bottom() * ppm;
-
-    switch (m_paperPattern) {
-    case PaperPattern::Lined: {
-        constexpr qreal stepMm = 8.0;
-        const qreal startY = std::floor(regionMm.top() / stepMm) * stepMm;
-        const qreal minY = drawMarginLine ? std::max(24.0, startY)
-                                          : (m_paperMode == PaperMode::HalfInfinite
-                                                 ? std::max(stepMm, startY)
-                                                 : startY);
-        const qreal maxY = drawMarginLine ? std::min(m_pageHeightMm - 10.0, regionMm.bottom())
-                                          : regionMm.bottom();
-
-        // Batch all horizontal lines into ONE drawLines() call with antialiasing off
-        // (strictly axis-aligned lines stay razor-sharp and render much faster).
-        QVector<QLineF> lines;
-        lines.reserve(static_cast<int>(std::max(0.0, (maxY - minY) / stepMm)) + 2);
-        for (qreal yMm = minY; yMm <= maxY; yMm += stepMm) {
-            const qreal yPx = origin.y() + yMm * ppm;
-            lines.append(QLineF(leftPx, yPx, rightPx, yPx));
-        }
-
-        const bool prevAA = painter.testRenderHint(QPainter::Antialiasing);
-        painter.setRenderHint(QPainter::Antialiasing, false);
-        painter.setPen(QPen(QColor("#CFE0F5"), std::max(0.8, 0.25 * ppm)));
-        painter.drawLines(lines);
-
-        if (drawMarginLine && m_pageWidthMm > 40.0) {
-            const qreal marginX = origin.x() + 25.0 * ppm;
-            if (marginX >= leftPx - 2.0 && marginX <= rightPx + 2.0) {
-                painter.setPen(QPen(QColor("#EFA7A7"), std::max(1.0, 0.3 * ppm)));
-                painter.drawLine(QPointF(marginX, topPx), QPointF(marginX, bottomPx));
-            }
-        }
-        painter.setRenderHint(QPainter::Antialiasing, prevAA);
-        break;
-    }
-
-    case PaperPattern::Grid: {
-        constexpr qreal stepMm = 5.0;
-        const qreal effectiveStep = (stepMm * ppm < 6.0) ? (stepMm * 2.0) : stepMm;
-        const qreal adjStartX = std::floor(regionMm.left() / effectiveStep) * effectiveStep;
-        const qreal adjStartY = std::floor(regionMm.top() / effectiveStep) * effectiveStep;
-
-        const int estX = static_cast<int>(std::max(0.0, (regionMm.right() - adjStartX) / effectiveStep)) + 2;
-        const int estY = static_cast<int>(std::max(0.0, (regionMm.bottom() - adjStartY) / effectiveStep)) + 2;
-        QVector<QLineF> lines;
-        lines.reserve(estX + estY);
-
-        for (qreal xMm = adjStartX; xMm <= regionMm.right(); xMm += effectiveStep) {
-            const qreal xPx = origin.x() + xMm * ppm;
-            lines.append(QLineF(xPx, topPx, xPx, bottomPx));
-        }
-        for (qreal yMm = adjStartY; yMm <= regionMm.bottom(); yMm += effectiveStep) {
-            const qreal yPx = origin.y() + yMm * ppm;
-            lines.append(QLineF(leftPx, yPx, rightPx, yPx));
-        }
-
-        const bool prevAA = painter.testRenderHint(QPainter::Antialiasing);
-        painter.setRenderHint(QPainter::Antialiasing, false);
-        painter.setPen(QPen(QColor("#DCE5F0"), std::max(0.7, 0.2 * ppm)));
-        painter.drawLines(lines);
-        painter.setRenderHint(QPainter::Antialiasing, prevAA);
-        break;
-    }
-
-    case PaperPattern::Dotted: {
-        constexpr qreal stepMm = 5.0;
-        const qreal effectiveStep = (stepMm * ppm < 8.0) ? (stepMm * 2.0) : stepMm;
-        const qreal startX = std::floor(regionMm.left() / effectiveStep) * effectiveStep;
-        const qreal startY = std::floor(regionMm.top() / effectiveStep) * effectiveStep;
-        const qreal radiusPx = std::clamp(0.32 * ppm, 1.0, 2.8);
-
-        // One single drawPoints() call with a round-capped pen is 10-20x faster
-        // than calling drawEllipse() thousands of times per frame!
-        const int estX = static_cast<int>(std::max(0.0, (regionMm.right() - startX) / effectiveStep)) + 2;
-        const int estY = static_cast<int>(std::max(0.0, (regionMm.bottom() - startY) / effectiveStep)) + 2;
-        QVector<QPointF> dots;
-        dots.reserve(estX * estY);
-
-        for (qreal yMm = startY; yMm <= regionMm.bottom(); yMm += effectiveStep) {
-            const qreal yPx = origin.y() + yMm * ppm;
-            for (qreal xMm = startX; xMm <= regionMm.right(); xMm += effectiveStep) {
-                const qreal xPx = origin.x() + xMm * ppm;
-                dots.append(QPointF(xPx, yPx));
-            }
-        }
-
-        painter.setPen(QPen(QColor("#B8C4D4"), radiusPx * 2.0, Qt::SolidLine, Qt::RoundCap));
-        painter.drawPoints(dots);
-        break;
-    }
-
-    case PaperPattern::Blank:
-        break;
-    }
-}
-
-void Canvas::drawPaperBackground(QPainter& painter, const QPointF& origin, qreal ppm) const {
-    const QRectF visWorld = visibleWorldRect(origin, ppm);
-
-    if (m_paperMode == PaperMode::Infinite) {
-        painter.fillRect(rect(), Qt::white);
-        drawPattern(painter, origin, ppm, visWorld, false);
-
-        // Subtle center anchor crosshair so you always recognize home.
-        const QPointF homePx = origin + homeWorldPoint() * ppm;
-        if (rect().adjusted(-20, -20, 20, 20).contains(homePx.toPoint())) {
-            painter.setPen(QPen(QColor("#94A3B8"), 1.2));
-            painter.drawLine(homePx + QPointF(-10, 0), homePx + QPointF(10, 0));
-            painter.drawLine(homePx + QPointF(0, -10), homePx + QPointF(0, 10));
-            painter.setPen(Qt::NoPen);
-            painter.setBrush(QColor("#64748B"));
-            painter.drawEllipse(homePx, 2.5, 2.5);
-        }
-        return;
-    }
-
-    if (m_paperMode == PaperMode::HalfInfinite) {
-        // Gray band above y = 0, endless white paper below (y >= 0, any x).
-        painter.fillRect(rect(), QColor("#E8EAED"));
-        const qreal topPx = origin.y();
-        if (topPx < height()) {
-            const QRectF sheetPx(0.0, std::max(0.0, topPx), width(), height() - std::max(0.0, topPx));
-            painter.fillRect(sheetPx, Qt::white);
-
-            const QRectF patternRegionMm =
-                visWorld.intersected(QRectF(visWorld.left(), 0.0, visWorld.width(), std::max(0.0, visWorld.bottom())));
-            drawPattern(painter, origin, ppm, patternRegionMm, false);
-
-            // Crisp top ceiling line + subtle center tick at x = pageCenter, y = 0.
-            if (topPx >= -2.0 && topPx <= height() + 2.0) {
-                painter.setPen(QPen(QColor("#CBD5E1"), 1.5));
-                painter.drawLine(QPointF(0.0, topPx), QPointF(width(), topPx));
-
-                const qreal centerX = origin.x() + homeWorldPoint().x() * ppm;
-                painter.setPen(QPen(QColor("#64748B"), 2.0));
-                painter.drawLine(QPointF(centerX, topPx), QPointF(centerX, topPx + 8.0));
-            }
-        }
-        return;
-    }
-
-    // Finite page mode (A4 or Custom).
-    painter.fillRect(rect(), QColor("#E8EAED"));
-
-    const QRectF paper(origin.x(), origin.y(), m_pageWidthMm * ppm, m_pageHeightMm * ppm);
-
-    painter.setPen(Qt::NoPen);
-    painter.setBrush(QColor(0, 0, 0, 28));
-    painter.drawRoundedRect(paper.translated(0.0, 4.0 * m_zoom), 4.0, 4.0);
-
-    painter.setPen(QPen(QColor("#D0D5DD"), 1.0));
-    painter.setBrush(Qt::white);
-    painter.drawRoundedRect(paper, 2.0, 2.0);
-
-    const QRectF visPaperPx = paper.intersected(QRectF(rect()));
-    if (visPaperPx.isEmpty()) {
-        return;
-    }
-
-    const QRectF visPaperMm(
-        (visPaperPx.topLeft() - origin) / ppm,
-        (visPaperPx.bottomRight() - origin) / ppm);
-    const QRectF clippedMm = visPaperMm.intersected(
-        QRectF(0.3, 0.3, m_pageWidthMm - 0.6, m_pageHeightMm - 0.6));
-
-    painter.save();
-    painter.setClipRect(paper);
-    drawPattern(painter, origin, ppm, clippedMm, true);
-    painter.restore();
-}
-
-void Canvas::drawStroke(QPainter& painter, const Stroke& stroke,
-                        const QPointF& origin, qreal ppm) const {
-    const auto& pts = stroke.points;
-    if (pts.empty()) {
-        return;
-    }
-
-    auto pressureWidthPx = [&](qreal pressure) -> qreal {
-        return std::max(0.6, stroke.baseWidth * ppm * (0.35 + 1.15 * pressure));
-    };
-
-    QPointF prevScreen = origin + pts[0].pos * ppm;
-
-    if (pts.size() == 1) {
-        const qreal r = pressureWidthPx(pts[0].pressure) / 2.0;
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(stroke.color);
-        painter.drawEllipse(prevScreen, r, r);
-        return;
-    }
-
-    painter.setBrush(Qt::NoBrush);
-
-    // Reuse a single QPen and batch consecutive segments with similar width
-    // so we avoid allocating & rebinding a pen on every single point.
-    QPen pen(stroke.color, 1.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
-    qreal currentWidth = -1.0;
-
-    QPolygonF run;
-    run.reserve(static_cast<int>(pts.size()));
-    run.append(prevScreen);
-
-    for (size_t i = 1; i < pts.size(); ++i) {
-        const QPointF currScreen = origin + pts[i].pos * ppm;
-        const qreal segWidth = pressureWidthPx(0.5 * (pts[i - 1].pressure + pts[i].pressure));
-
-        if (currentWidth < 0.0) {
-            currentWidth = segWidth;
-            pen.setWidthF(currentWidth);
-            painter.setPen(pen);
-            run.append(currScreen);
-        } else if (std::abs(segWidth - currentWidth) <= 0.15) {
-            run.append(currScreen);
-        } else {
-            painter.drawPolyline(run);
-            run.clear();
-            run.append(prevScreen);
-            run.append(currScreen);
-            currentWidth = segWidth;
-            pen.setWidthF(currentWidth);
-            painter.setPen(pen);
-        }
-        prevScreen = currScreen;
-    }
-    if (run.size() >= 2) {
-        painter.drawPolyline(run);
-    }
+void Canvas::resetInkCache() {
+    m_inkCache = QPixmap();
+    m_inkCacheWorldMm = QRectF();
+    m_inkCacheDirty = true;
 }
 
 void Canvas::rebuildInkCache(const QPointF& origin, qreal ppm) {
     const qreal dpr = devicePixelRatioF();
     const QRectF visWorld = visibleWorldRect(origin, ppm);
 
-    // 25% overscan on each side keeps panning smooth while keeping bitmap memory ~2.5x smaller.
     qreal padX = visWorld.width() * kCacheOverscanFraction;
     qreal padY = visWorld.height() * kCacheOverscanFraction;
 
     const qreal maxLogicalW = kMaxCacheDimPx / dpr;
     const qreal maxLogicalH = kMaxCacheDimPx / dpr;
-    const qreal maxPadX = std::max(0.0, (maxLogicalW / ppm - visWorld.width()) * 0.5);
-    const qreal maxPadY = std::max(0.0, (maxLogicalH / ppm - visWorld.height()) * 0.5);
-    padX = std::min(padX, maxPadX);
-    padY = std::min(padY, maxPadY);
+    padX = std::min(padX, std::max(0.0, (maxLogicalW / ppm - visWorld.width()) * 0.5));
+    padY = std::min(padY, std::max(0.0, (maxLogicalH / ppm - visWorld.height()) * 0.5));
 
     const QRectF rawCacheWorld = visWorld.adjusted(-padX, -padY, padX, padY);
 
-    // Snap the cache top-left to the EXACT physical pixel grid of the Canvas widget
-    // and derive cacheWorld from the actual integer pixel dimensions.
-    // Result: ZERO fractional skew, ZERO sub-pixel stroke shift on pen-up!
+    // Snap cache origin to exact physical pixels -> ZERO sub-pixel shift on pen-up!
     const qreal cacheLeftLogical = std::floor((origin.x() + rawCacheWorld.left() * ppm) * dpr) / dpr;
     const qreal cacheTopLogical = std::floor((origin.y() + rawCacheWorld.top() * ppm) * dpr) / dpr;
     const qreal alignedWorldLeft = (cacheLeftLogical - origin.x()) / ppm;
     const qreal alignedWorldTop = (cacheTopLogical - origin.y()) / ppm;
 
-    const qreal rawW = rawCacheWorld.right() - alignedWorldLeft;
-    const qreal rawH = rawCacheWorld.bottom() - alignedWorldTop;
-    const int wPx = std::max(1, static_cast<int>(std::ceil(rawW * ppm * dpr)));
-    const int hPx = std::max(1, static_cast<int>(std::ceil(rawH * ppm * dpr)));
-
+    const int wPx = std::max(1, static_cast<int>(std::ceil((rawCacheWorld.right() - alignedWorldLeft) * ppm * dpr)));
+    const int hPx = std::max(1, static_cast<int>(std::ceil((rawCacheWorld.bottom() - alignedWorldTop) * ppm * dpr)));
     const QRectF cacheWorld(alignedWorldLeft, alignedWorldTop,
                             wPx / (ppm * dpr), hPx / (ppm * dpr));
 
@@ -868,16 +523,16 @@ void Canvas::rebuildInkCache(const QPointF& origin, qreal ppm) {
     m_inkCache.fill(Qt::transparent);
 
     const QPointF cacheOrigin = -cacheWorld.topLeft() * ppm;
-
     QPainter painter(&m_inkCache);
     painter.setRenderHint(QPainter::Antialiasing, true);
-    applyClipForPaperMode(painter, cacheOrigin, ppm);
+    CanvasRenderer::applyClipForPaperMode(painter, m_paperMode, cacheOrigin, ppm,
+                                          m_pageWidthMm, m_pageHeightMm);
 
     for (const Stroke& stroke : m_strokes) {
-        if (!cacheWorld.intersects(paddedBoundsMm(stroke))) {
+        if (!cacheWorld.intersects(StrokeMath::paddedBoundsMm(stroke))) {
             continue;
         }
-        drawStroke(painter, stroke, cacheOrigin, ppm);
+        CanvasRenderer::drawStroke(painter, stroke, cacheOrigin, ppm);
     }
 
     m_inkCacheWorldMm = cacheWorld;
@@ -887,22 +542,20 @@ void Canvas::rebuildInkCache(const QPointF& origin, qreal ppm) {
 
 void Canvas::stampStrokeToCache(const Stroke& stroke) {
     if (m_inkCacheDirty || m_isNavigating || m_inkCache.isNull() ||
-        !m_inkCacheWorldMm.contains(paddedBoundsMm(stroke))) {
+        !m_inkCacheWorldMm.contains(StrokeMath::paddedBoundsMm(stroke))) {
         m_inkCacheDirty = true;
         return;
     }
 
     const QPointF cacheOrigin = -m_inkCacheWorldMm.topLeft() * m_inkCachePpm;
-
     QPainter painter(&m_inkCache);
     painter.setRenderHint(QPainter::Antialiasing, true);
-    applyClipForPaperMode(painter, cacheOrigin, m_inkCachePpm);
-    drawStroke(painter, stroke, cacheOrigin, m_inkCachePpm);
+    CanvasRenderer::applyClipForPaperMode(painter, m_paperMode, cacheOrigin, m_inkCachePpm,
+                                          m_pageWidthMm, m_pageHeightMm);
+    CanvasRenderer::drawStroke(painter, stroke, cacheOrigin, m_inkCachePpm);
 }
 
 void Canvas::eraseRegionFromCache(const QRectF& erasedWorldMm) {
-    // Fast partial update: clear & redraw ONLY the tiny bounding box of deleted strokes
-    // instead of wiping and redrawing the entire HiDPI ink bitmap!
     if (m_inkCacheDirty || m_isNavigating || m_inkCache.isNull() ||
         !m_inkCacheWorldMm.contains(erasedWorldMm)) {
         m_inkCacheDirty = true;
@@ -916,9 +569,8 @@ void Canvas::eraseRegionFromCache(const QRectF& erasedWorldMm) {
 
     QPainter painter(&m_inkCache);
     painter.setRenderHint(QPainter::Antialiasing, true);
-
-    // Apply paper boundary FIRST, then intersect with the tiny erased rectangle.
-    applyClipForPaperMode(painter, cacheOrigin, m_inkCachePpm);
+    CanvasRenderer::applyClipForPaperMode(painter, m_paperMode, cacheOrigin, m_inkCachePpm,
+                                          m_pageWidthMm, m_pageHeightMm);
     painter.setClipRect(clipPx, Qt::IntersectClip);
 
     painter.setCompositionMode(QPainter::CompositionMode_Clear);
@@ -926,12 +578,14 @@ void Canvas::eraseRegionFromCache(const QRectF& erasedWorldMm) {
     painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
 
     for (const Stroke& stroke : m_strokes) {
-        if (!erasedWorldMm.intersects(paddedBoundsMm(stroke))) {
+        if (!erasedWorldMm.intersects(StrokeMath::paddedBoundsMm(stroke))) {
             continue;
         }
-        drawStroke(painter, stroke, cacheOrigin, m_inkCachePpm);
+        CanvasRenderer::drawStroke(painter, stroke, cacheOrigin, m_inkCachePpm);
     }
 }
+
+// --- Paint & Resize ---
 
 void Canvas::paintEvent(QPaintEvent* /*event*/) {
     QPainter painter(this);
@@ -941,7 +595,9 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
     qreal ppm = 1.0;
     computeView(origin, ppm);
 
-    drawPaperBackground(painter, origin, ppm);
+    CanvasRenderer::drawPaperBackground(painter, rect(), m_paperMode, m_paperPattern,
+                                        origin, ppm, m_zoom, m_pageWidthMm, m_pageHeightMm,
+                                        homeWorldPoint());
     updateCenterButtonVisibility(origin, ppm);
 
     const QRectF visWorld = visibleWorldRect(origin, ppm);
@@ -960,19 +616,17 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
     if (needRebuild && !m_strokes.empty()) {
         rebuildInkCache(origin, ppm);
     } else if (m_inkCacheDirty && m_strokes.empty()) {
-        m_inkCache = QPixmap();
-        m_inkCacheWorldMm = QRectF();
+        resetInkCache();
         m_inkCacheDirty = false;
     }
 
     if (!m_strokes.empty() && !m_inkCache.isNull()) {
         painter.save();
-        applyClipForPaperMode(painter, origin, ppm);
-
+        CanvasRenderer::applyClipForPaperMode(painter, m_paperMode, origin, ppm,
+                                              m_pageWidthMm, m_pageHeightMm);
         const bool isUnscaled = std::abs(ppm - m_inkCachePpm) / std::max(1e-6, m_inkCachePpm) < 1e-4;
         painter.setRenderHint(QPainter::Antialiasing, false);
         if (isUnscaled) {
-            // Exact 1:1 physical-pixel copy -> ZERO sub-pixel shift when lifting the pen!
             const QPointF dstLogical(
                 std::round((origin.x() + m_inkCacheWorldMm.left() * ppm) * dpr) / dpr,
                 std::round((origin.y() + m_inkCacheWorldMm.top() * ppm) * dpr) / dpr);
@@ -985,23 +639,23 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
             painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
             painter.drawPixmap(dstRect, m_inkCache, QRectF(m_inkCache.rect()));
         }
-
         painter.restore();
     }
 
     if (m_isDrawing) {
         painter.save();
-        applyClipForPaperMode(painter, origin, ppm);
-        drawStroke(painter, m_activeStroke, origin, ppm);
+        CanvasRenderer::applyClipForPaperMode(painter, m_paperMode, origin, ppm,
+                                              m_pageWidthMm, m_pageHeightMm);
+        CanvasRenderer::drawStroke(painter, m_activeStroke, origin, ppm);
         painter.restore();
     }
 
-    // Draw Lasso selection loop or active selection box + moving strokes.
     if (!m_draggingStrokes.empty()) {
         painter.save();
-        applyClipForPaperMode(painter, origin, ppm);
+        CanvasRenderer::applyClipForPaperMode(painter, m_paperMode, origin, ppm,
+                                              m_pageWidthMm, m_pageHeightMm);
         for (const Stroke& stroke : m_draggingStrokes) {
-            drawStroke(painter, stroke, origin, ppm);
+            CanvasRenderer::drawStroke(painter, stroke, origin, ppm);
         }
         painter.restore();
     }
@@ -1018,13 +672,12 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
     }
 
     if ((!m_selectedIndices.empty() || !m_draggingStrokes.empty()) && !m_selectionBoundsMm.isEmpty()) {
-        const QRectF boxScreen(
-            origin + m_selectionBoundsMm.topLeft() * ppm,
-            QSizeF(m_selectionBoundsMm.width() * ppm, m_selectionBoundsMm.height() * ppm));
-        const QRectF padded = boxScreen.adjusted(-6.0, -6.0, 6.0, 6.0);
+        const QRectF boxScreen(origin + m_selectionBoundsMm.topLeft() * ppm,
+                               QSizeF(m_selectionBoundsMm.width() * ppm,
+                                      m_selectionBoundsMm.height() * ppm));
         painter.setPen(QPen(QColor("#2563EB"), 1.5, Qt::DashLine));
         painter.setBrush(QColor(37, 99, 235, 16));
-        painter.drawRoundedRect(padded, 6.0, 6.0);
+        painter.drawRoundedRect(boxScreen.adjusted(-6.0, -6.0, 6.0, 6.0), 6.0, 6.0);
 
         const QRectF tag(16.0, 16.0, 132.0, 26.0);
         painter.setPen(Qt::NoPen);
@@ -1056,10 +709,8 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
             const bool isPartial = (m_eraserMode == EraserMode::Partial);
             const QPointF eraserScreen = origin + m_eraserWorldPos * ppm;
             const qreal rPx = std::max(4.0, m_eraserRadiusMm * ppm);
-            const QColor accent = isPartial ? QColor("#D97706") : QColor("#EF4444");
-            const QColor fill = isPartial ? QColor(245, 158, 11, 38) : QColor(239, 68, 68, 35);
-            painter.setPen(QPen(accent, 1.5));
-            painter.setBrush(fill);
+            painter.setPen(QPen(isPartial ? QColor("#D97706") : QColor("#EF4444"), 1.5));
+            painter.setBrush(isPartial ? QColor(245, 158, 11, 38) : QColor(239, 68, 68, 35));
             painter.drawEllipse(eraserScreen, rPx, rPx);
 
             const QRectF tag(16.0, 16.0, isPartial ? 116.0 : 80.0, 26.0);
@@ -1071,7 +722,6 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
         }
     }
 
-    // Subtle zoom badge in bottom-right whenever zoomed away from 100% or locked.
     if (std::abs(m_zoom - 1.0) > 0.01 || m_zoomLocked) {
         const QString label = m_zoomLocked
                                   ? QString("%1% (Locked)").arg(qRound(m_zoom * 100.0))
@@ -1085,7 +735,6 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
         painter.drawText(badge, Qt::AlignCenter, label);
     }
 
-    // Brief feedback toast pill (e.g., "Undo", "Redo", "Pen", "Eraser", "Lasso").
     if (!m_toastText.isEmpty()) {
         const qreal tw = std::max(72.0, m_toastText.size() * 8.5 + 24.0);
         const QRectF toast((width() - tw) * 0.5, height() - 84.0, tw, 30.0);
@@ -1103,8 +752,6 @@ void Canvas::resizeEvent(QResizeEvent* event) {
     m_isNavigating = false;
     clampPan();
 
-    // Only rebuild the ink cache if the new viewport actually escapes the overscan
-    // or changed zoom scale (e.g., Top <-> Bottom or Mini <-> Full stays instant!).
     QPointF origin;
     qreal ppm = 1.0;
     computeView(origin, ppm);
@@ -1118,6 +765,8 @@ void Canvas::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
 }
 
+// --- Stroke & Eraser ---
+
 void Canvas::beginStroke(const QPointF& worldPos, qreal pressure) {
     stopInertia(false);
     if (m_isNavigating) {
@@ -1130,7 +779,7 @@ void Canvas::beginStroke(const QPointF& worldPos, qreal pressure) {
     m_activeStroke.color = m_penColor;
     m_activeStroke.baseWidth = m_penWidthMm;
     m_activeStroke.points.push_back(StrokePoint{worldPos, std::clamp(pressure, 0.0, 1.0)});
-    expandBounds(m_activeStroke.boundsMm, worldPos, true);
+    StrokeMath::expandBounds(m_activeStroke.boundsMm, worldPos, true);
     m_isDrawing = true;
     update();
 }
@@ -1146,7 +795,7 @@ void Canvas::continueStroke(const QPointF& worldPos, qreal pressure) {
         }
     }
     m_activeStroke.points.push_back(StrokePoint{worldPos, std::clamp(pressure, 0.0, 1.0)});
-    expandBounds(m_activeStroke.boundsMm, worldPos, false);
+    StrokeMath::expandBounds(m_activeStroke.boundsMm, worldPos, false);
     update();
 }
 
@@ -1172,14 +821,12 @@ void Canvas::beginErase(const QPointF& worldPos) {
     if (m_eraserMode == EraserMode::Lasso) {
         m_lassoWorldPoints.clear();
         m_lassoWorldPoints.append(worldPos);
-        update();
     } else if (m_eraserMode == EraserMode::Partial) {
         erasePartialAt(worldPos, m_eraserRadiusMm);
-        update();
     } else {
         eraseAt(worldPos, m_eraserRadiusMm);
-        update();
     }
+    update();
 }
 
 void Canvas::continueErase(const QPointF& worldPos) {
@@ -1190,14 +837,12 @@ void Canvas::continueErase(const QPointF& worldPos) {
                        worldPos.y() - m_lassoWorldPoints.back().y()) >= 0.4) {
             m_lassoWorldPoints.append(worldPos);
         }
-        update();
     } else if (m_eraserMode == EraserMode::Partial) {
         erasePartialAt(worldPos, m_eraserRadiusMm);
-        update();
     } else {
         eraseAt(worldPos, m_eraserRadiusMm);
-        update();
     }
+    update();
 }
 
 void Canvas::endErase() {
@@ -1227,160 +872,52 @@ void Canvas::eraseAt(const QPointF& worldPos, qreal radiusMm) {
     m_strokes.erase(
         std::remove_if(m_strokes.begin(), m_strokes.end(),
                        [&](const Stroke& stroke) {
-                           const auto& pts = stroke.points;
-                           bool hit = false;
-                           if (pts.empty()) {
-                               return true;
-                           }
-                           if (!eraserBox.intersects(paddedBoundsMm(stroke))) {
+                           if (!eraserBox.intersects(StrokeMath::paddedBoundsMm(stroke))) {
                                return false;
                            }
-                           if (pts.size() == 1) {
-                               const qreal d = std::hypot(worldPos.x() - pts[0].pos.x(),
-                                                          worldPos.y() - pts[0].pos.y());
-                               hit = (d <= radiusMm);
-                           } else {
-                               for (size_t i = 1; i < pts.size(); ++i) {
-                                   if (distancePointToSegment(worldPos, pts[i - 1].pos, pts[i].pos) <= radiusMm) {
-                                       hit = true;
-                                       break;
-                                   }
-                               }
+                           if (!StrokeMath::strokeHitsCircle(stroke, worldPos, radiusMm)) {
+                               return false;
                            }
-                           if (hit) {
-                               const QRectF box = paddedBoundsMm(stroke).adjusted(-1.5, -1.5, 1.5, 1.5);
-                               erasedWorldMm = hasErasedRect ? erasedWorldMm.united(box) : box;
-                               hasErasedRect = true;
-                           }
-                           return hit;
+                           const QRectF box = StrokeMath::paddedBoundsMm(stroke).adjusted(-1.5, -1.5, 1.5, 1.5);
+                           erasedWorldMm = hasErasedRect ? erasedWorldMm.united(box) : box;
+                           hasErasedRect = true;
+                           return true;
                        }),
         m_strokes.end());
 
     if (m_strokes.size() != before) {
         m_eraseDidModify = true;
         if (m_strokes.empty()) {
-            m_inkCache = QPixmap();
-            m_inkCacheWorldMm = QRectF();
+            resetInkCache();
             m_inkCacheDirty = false;
         } else if (hasErasedRect) {
             eraseRegionFromCache(erasedWorldMm);
         } else {
             m_inkCacheDirty = true;
         }
-        update();
     }
 }
 
 void Canvas::erasePartialAt(const QPointF& worldPos, qreal radiusMm) {
-    // Splits strokes analytically where segments cross the eraser circle,
-    // leaving everything outside the circle intact with its original pressure & color.
     const QRectF eraserBox(worldPos.x() - radiusMm, worldPos.y() - radiusMm,
                            radiusMm * 2.0, radiusMm * 2.0);
-    const qreal rSq = radiusMm * radiusMm;
-    auto isInside = [&](const QPointF& pt) {
-        const qreal dx = pt.x() - worldPos.x();
-        const qreal dy = pt.y() - worldPos.y();
-        return (dx * dx + dy * dy) <= rSq;
-    };
-
     bool anyChanged = false;
     QRectF dirtyWorldMm;
     bool hasDirtyRect = false;
-    auto markDirty = [&](const QRectF& box) {
-        const QRectF padded = box.adjusted(-1.5, -1.5, 1.5, 1.5);
-        dirtyWorldMm = hasDirtyRect ? dirtyWorldMm.united(padded) : padded;
-        hasDirtyRect = true;
-    };
 
     std::vector<Stroke> nextStrokes;
     nextStrokes.reserve(m_strokes.size() + 4);
 
     for (Stroke& stroke : m_strokes) {
-        const auto& pts = stroke.points;
-        if (pts.empty()) {
-            anyChanged = true;
-            continue;
-        }
-        if (!eraserBox.intersects(paddedBoundsMm(stroke))) {
+        if (!eraserBox.intersects(StrokeMath::paddedBoundsMm(stroke))) {
             nextStrokes.push_back(std::move(stroke));
             continue;
         }
-
-        // Single-point dot: delete only if its center falls inside the circle.
-        if (pts.size() == 1) {
-            if (isInside(pts[0].pos)) {
-                markDirty(paddedBoundsMm(stroke));
-                anyChanged = true;
-            } else {
-                nextStrokes.push_back(std::move(stroke));
-            }
-            continue;
-        }
-
-        bool strokeModified = false;
         std::vector<Stroke> fragments;
-        Stroke current;
-        current.color = stroke.color;
-        current.baseWidth = stroke.baseWidth;
-
-        auto flushFragment = [&]() {
-            if (!current.points.empty()) {
-                recomputeBounds(current);
-                fragments.push_back(std::move(current));
-                current = Stroke{};
-                current.color = stroke.color;
-                current.baseWidth = stroke.baseWidth;
-            }
-        };
-
-        if (!isInside(pts[0].pos)) {
-            current.points.push_back(pts[0]);
-        } else {
-            strokeModified = true;
-        }
-
-        for (size_t i = 1; i < pts.size(); ++i) {
-            const StrokePoint& a = pts[i - 1];
-            const StrokePoint& b = pts[i];
-            const bool aIn = isInside(a.pos);
-            const bool bIn = isInside(b.pos);
-
-            qreal t1 = 0.0;
-            qreal t2 = 0.0;
-            const bool hits = segmentCircleIntersections(a.pos, b.pos, worldPos, radiusMm, t1, t2);
-
-            if (!aIn && !bIn) {
-                if (hits && t1 > 0.0 && t2 < 1.0 && t1 < t2) {
-                    // Segment punches straight through the circle -> split into two fragments!
-                    current.points.push_back(lerpStrokePoint(a, b, t1));
-                    flushFragment();
-                    current.points.push_back(lerpStrokePoint(a, b, t2));
-                    current.points.push_back(b);
-                    strokeModified = true;
-                } else {
-                    current.points.push_back(b);
-                }
-            } else if (!aIn && bIn) {
-                if (hits && t1 >= 0.0 && t1 <= 1.0) {
-                    current.points.push_back(lerpStrokePoint(a, b, t1));
-                }
-                flushFragment();
-                strokeModified = true;
-            } else if (aIn && !bIn) {
-                if (hits && t2 >= 0.0 && t2 <= 1.0) {
-                    current.points.push_back(lerpStrokePoint(a, b, t2));
-                }
-                current.points.push_back(b);
-                strokeModified = true;
-            } else {
-                // Both endpoints inside circle -> erased.
-                strokeModified = true;
-            }
-        }
-        flushFragment();
-
-        if (strokeModified) {
-            markDirty(paddedBoundsMm(stroke));
+        if (StrokeMath::splitStrokeByCircle(stroke, worldPos, radiusMm, fragments)) {
+            const QRectF box = StrokeMath::paddedBoundsMm(stroke).adjusted(-1.5, -1.5, 1.5, 1.5);
+            dirtyWorldMm = hasDirtyRect ? dirtyWorldMm.united(box) : box;
+            hasDirtyRect = true;
             anyChanged = true;
             for (Stroke& frag : fragments) {
                 nextStrokes.push_back(std::move(frag));
@@ -1394,11 +931,9 @@ void Canvas::erasePartialAt(const QPointF& worldPos, qreal radiusMm) {
         m_eraseDidModify = true;
         m_strokes = std::move(nextStrokes);
         if (m_strokes.empty()) {
-            m_inkCache = QPixmap();
-            m_inkCacheWorldMm = QRectF();
+            resetInkCache();
             m_inkCacheDirty = false;
         } else if (hasDirtyRect) {
-            // Only the tiny area actually erased by the circle needs refreshing!
             const QRectF localDirty = eraserBox.adjusted(-2.0, -2.0, 2.0, 2.0).intersected(dirtyWorldMm);
             eraseRegionFromCache(localDirty.isEmpty() ? dirtyWorldMm : localDirty);
         } else {
@@ -1411,7 +946,6 @@ void Canvas::applyLassoErase() {
     if (m_lassoWorldPoints.size() < 3) {
         return;
     }
-
     const QRectF lassoBounds = m_lassoWorldPoints.boundingRect();
     const size_t before = m_strokes.size();
     QRectF erasedWorldMm;
@@ -1420,37 +954,23 @@ void Canvas::applyLassoErase() {
     m_strokes.erase(
         std::remove_if(m_strokes.begin(), m_strokes.end(),
                        [&](const Stroke& stroke) {
-                           const auto& pts = stroke.points;
-                           if (pts.empty()) {
-                               return true;
-                           }
-                           if (!lassoBounds.intersects(paddedBoundsMm(stroke))) {
+                           if (!lassoBounds.intersects(StrokeMath::paddedBoundsMm(stroke))) {
                                return false;
                            }
-
-                           size_t insideCount = 0;
-                           for (const StrokePoint& pt : pts) {
-                               if (m_lassoWorldPoints.containsPoint(pt.pos, Qt::OddEvenFill)) {
-                                   ++insideCount;
-                               }
+                           if (!StrokeMath::strokeSurroundedByLoop(stroke, m_lassoWorldPoints)) {
+                               return false;
                            }
-                           const bool surrounded =
-                               (pts.size() == 1) ? (insideCount == 1)
-                                                 : (insideCount * 2 >= pts.size());
-                           if (surrounded) {
-                               const QRectF box = paddedBoundsMm(stroke).adjusted(-1.5, -1.5, 1.5, 1.5);
-                               erasedWorldMm = hasErasedRect ? erasedWorldMm.united(box) : box;
-                               hasErasedRect = true;
-                           }
-                           return surrounded;
+                           const QRectF box = StrokeMath::paddedBoundsMm(stroke).adjusted(-1.5, -1.5, 1.5, 1.5);
+                           erasedWorldMm = hasErasedRect ? erasedWorldMm.united(box) : box;
+                           hasErasedRect = true;
+                           return true;
                        }),
         m_strokes.end());
 
     if (m_strokes.size() != before) {
         m_eraseDidModify = true;
         if (m_strokes.empty()) {
-            m_inkCache = QPixmap();
-            m_inkCacheWorldMm = QRectF();
+            resetInkCache();
             m_inkCacheDirty = false;
         } else if (hasErasedRect) {
             eraseRegionFromCache(erasedWorldMm);
@@ -1460,13 +980,13 @@ void Canvas::applyLassoErase() {
     }
 }
 
-// --- Lasso Select & Move tool (completely separate from Eraser Lasso!) ---
+// --- Lasso Select & Move ---
 
 void Canvas::recomputeSelectionBounds() {
     m_selectionBoundsMm = QRectF();
     bool first = true;
     auto include = [&](const Stroke& s) {
-        const QRectF b = paddedBoundsMm(s);
+        const QRectF b = StrokeMath::paddedBoundsMm(s);
         m_selectionBoundsMm = first ? b : m_selectionBoundsMm.united(b);
         first = false;
     };
@@ -1490,12 +1010,10 @@ void Canvas::deleteSelection() {
     if (m_selectedIndices.empty() && m_draggingStrokes.empty()) {
         return;
     }
-
     if (!m_draggingStrokes.empty()) {
         m_draggingStrokes.clear();
         m_isDraggingSelection = false;
     }
-
     if (!m_selectedIndices.empty()) {
         pushUndoSnapshot(m_strokes);
         std::vector<bool> toRemove(m_strokes.size(), false);
@@ -1504,7 +1022,7 @@ void Canvas::deleteSelection() {
         for (size_t idx : m_selectedIndices) {
             if (idx < m_strokes.size()) {
                 toRemove[idx] = true;
-                const QRectF box = paddedBoundsMm(m_strokes[idx]).adjusted(-1.5, -1.5, 1.5, 1.5);
+                const QRectF box = StrokeMath::paddedBoundsMm(m_strokes[idx]).adjusted(-1.5, -1.5, 1.5, 1.5);
                 dirtyWorldMm = hasDirty ? dirtyWorldMm.united(box) : box;
                 hasDirty = true;
             }
@@ -1520,8 +1038,7 @@ void Canvas::deleteSelection() {
         m_selectedIndices.clear();
 
         if (m_strokes.empty()) {
-            m_inkCache = QPixmap();
-            m_inkCacheWorldMm = QRectF();
+            resetInkCache();
             m_inkCacheDirty = false;
         } else if (hasDirty) {
             eraseRegionFromCache(dirtyWorldMm);
@@ -1529,19 +1046,16 @@ void Canvas::deleteSelection() {
             m_inkCacheDirty = true;
         }
     }
-
     m_selectionBoundsMm = QRectF();
     update();
 }
 
 void Canvas::beginLassoSelect(const QPointF& worldPos) {
-    // Tapping inside an existing selection box starts dragging those strokes!
     if (!m_selectedIndices.empty() &&
         m_selectionBoundsMm.adjusted(-3.0, -3.0, 3.0, 3.0).contains(worldPos)) {
         beginSelectionDrag(worldPos);
         return;
     }
-
     clearSelection();
     m_isSelectingLasso = true;
     m_lassoWorldPoints.clear();
@@ -1579,24 +1093,14 @@ void Canvas::endLassoSelect() {
     if (m_lassoWorldPoints.size() >= 3) {
         const QRectF lassoBounds = m_lassoWorldPoints.boundingRect();
         for (size_t i = 0; i < m_strokes.size(); ++i) {
-            const auto& pts = m_strokes[i].points;
-            if (pts.empty() || !lassoBounds.intersects(paddedBoundsMm(m_strokes[i]))) {
+            if (!lassoBounds.intersects(StrokeMath::paddedBoundsMm(m_strokes[i]))) {
                 continue;
             }
-            size_t insideCount = 0;
-            for (const StrokePoint& pt : pts) {
-                if (m_lassoWorldPoints.containsPoint(pt.pos, Qt::OddEvenFill)) {
-                    ++insideCount;
-                }
-            }
-            const bool surrounded =
-                (pts.size() == 1) ? (insideCount == 1) : (insideCount * 2 >= pts.size());
-            if (surrounded) {
+            if (StrokeMath::strokeSurroundedByLoop(m_strokes[i], m_lassoWorldPoints)) {
                 m_selectedIndices.push_back(i);
             }
         }
     }
-
     m_lassoWorldPoints.clear();
     recomputeSelectionBounds();
     update();
@@ -1606,17 +1110,15 @@ void Canvas::beginSelectionDrag(const QPointF& worldPos) {
     if (m_selectedIndices.empty()) {
         return;
     }
-
-    // Lift selected strokes OUT of m_strokes and erase them from the cache once,
-    // so dragging them live on top produces zero ghost trails and smooth 120 FPS!
     pushUndoSnapshot(m_strokes);
+
     std::vector<bool> picked(m_strokes.size(), false);
     QRectF dirtyWorldMm;
     bool hasDirty = false;
     for (size_t idx : m_selectedIndices) {
         if (idx < m_strokes.size()) {
             picked[idx] = true;
-            const QRectF box = paddedBoundsMm(m_strokes[idx]).adjusted(-1.5, -1.5, 1.5, 1.5);
+            const QRectF box = StrokeMath::paddedBoundsMm(m_strokes[idx]).adjusted(-1.5, -1.5, 1.5, 1.5);
             dirtyWorldMm = hasDirty ? dirtyWorldMm.united(box) : box;
             hasDirty = true;
         }
@@ -1636,8 +1138,7 @@ void Canvas::beginSelectionDrag(const QPointF& worldPos) {
     m_selectedIndices.clear();
 
     if (m_strokes.empty()) {
-        m_inkCache = QPixmap();
-        m_inkCacheWorldMm = QRectF();
+        resetInkCache();
         m_inkCacheDirty = false;
     } else if (hasDirty) {
         eraseRegionFromCache(dirtyWorldMm);
@@ -1659,7 +1160,6 @@ void Canvas::continueSelectionDrag(const QPointF& worldPos) {
     if (delta.isNull()) {
         return;
     }
-
     for (Stroke& s : m_draggingStrokes) {
         for (StrokePoint& pt : s.points) {
             pt.pos += delta;
@@ -1675,7 +1175,6 @@ void Canvas::endSelectionDrag() {
         return;
     }
     m_isDraggingSelection = false;
-
     m_selectedIndices.clear();
     for (Stroke& s : m_draggingStrokes) {
         stampStrokeToCache(s);
@@ -1687,9 +1186,9 @@ void Canvas::endSelectionDrag() {
     update();
 }
 
+// --- Input Events ---
+
 void Canvas::tabletEvent(QTabletEvent* event) {
-    // Crucial: never draw under child buttons (like the top-right fullscreen button
-    // or "Back to Center" pill) — let Qt synthesize a real click for them instead!
     if (!m_isDrawing && !m_isErasing && !m_isSelectingLasso && !m_isDraggingSelection &&
         !m_isPenPanning && childAt(event->position().toPoint()) != nullptr) {
         event->ignore();
@@ -1701,15 +1200,11 @@ void Canvas::tabletEvent(QTabletEvent* event) {
 
     const bool physicalEraser = (event->pointerType() == QPointingDevice::PointerType::Eraser);
     const Qt::MouseButtons activeButtons = event->buttons() | event->button();
-
-    // Rising-edge detection for single-press barrel button toggling (Lenovo, HP, etc.)
     const Qt::MouseButtons newlyPressedButtons = activeButtons & ~m_prevHoverButtons;
     const bool newlyPressedEraser = physicalEraser && !m_prevHoverEraser;
     m_prevHoverButtons = event->buttons();
     m_prevHoverEraser = physicalEraser;
 
-    // Brand-agnostic "Detect Button" mode: captures whichever hardware signal
-    // your specific pen (Lenovo, HP, Surface, Dell, Wacom...) sends to Windows!
     if (m_detectingSlot != 0) {
         int detectedCode = 0;
         QString label;
@@ -1745,13 +1240,11 @@ void Canvas::tabletEvent(QTabletEvent* event) {
     }
 
     stopInertia(false);
-    if (m_isPanningTouch || m_isPinching) {
-        m_isPanningTouch = false;
-        m_isPinching = false;
-        m_panTouchId = -1;
-        m_pinchId0 = -1;
-        m_pinchId1 = -1;
-    }
+    m_isPanningTouch = false;
+    m_isPinching = false;
+    m_panTouchId = -1;
+    m_pinchId0 = -1;
+    m_pinchId1 = -1;
 
     const QPointF worldPos = screenToWorld(event->position());
 
@@ -1772,8 +1265,6 @@ void Canvas::tabletEvent(QTabletEvent* event) {
         return std::nullopt;
     };
 
-    // Single-press Toggle Mode: clicking a pen button once while hovering switches
-    // straight to Eraser/Lasso; clicking it again switches right back to Pen!
     if (m_buttonToggleMode && !m_isDrawing && !m_isErasing &&
         !m_isSelectingLasso && !m_isDraggingSelection && !m_isPenPanning &&
         (event->type() == QEvent::TabletMove || event->type() == QEvent::TabletPress) &&
@@ -1967,9 +1458,9 @@ void Canvas::mouseMoveEvent(QMouseEvent* event) {
         QPointF origin;
         qreal ppm = 1.0;
         computeView(origin, ppm);
-        const QPointF deltaScreen = event->position() - m_lastMousePanPos;
+        const QPointF delta = event->position() - m_lastMousePanPos;
         m_lastMousePanPos = event->position();
-        m_panMm -= deltaScreen / ppm;
+        m_panMm -= delta / ppm;
         clampPan();
         scheduleSharpRebuild();
         event->accept();
@@ -2167,7 +1658,6 @@ bool Canvas::event(QEvent* e) {
                 const QPointF mid = 0.5 * (p0->position() + p1->position());
                 const qreal dist = std::hypot(p1->position().x() - p0->position().x(),
                                               p1->position().y() - p0->position().y());
-
                 QPointF origin;
                 qreal ppm = 1.0;
                 computeView(origin, ppm);
@@ -2194,7 +1684,6 @@ bool Canvas::event(QEvent* e) {
                 m_pinchId1 = -1;
                 m_panVelocityPxPerSec = QPointF(0.0, 0.0);
             }
-
             const QEventPoint& pt = pts[0];
             if (penNearby || looksLikePalm(pt)) {
                 m_isPanningTouch = false;
@@ -2202,7 +1691,6 @@ bool Canvas::event(QEvent* e) {
                 e->accept();
                 return true;
             }
-
             if (!m_isPanningTouch || pt.id() != m_panTouchId) {
                 m_isPanningTouch = true;
                 m_panTouchId = pt.id();
@@ -2214,20 +1702,17 @@ bool Canvas::event(QEvent* e) {
                 const qreal dtSec = std::max(0.001, dtMs / 1000.0);
                 const QPointF delta = pt.position() - m_lastSingleTouchPos;
                 m_lastSingleTouchPos = pt.position();
-
                 if (!delta.isNull()) {
                     QPointF origin;
                     qreal ppm = 1.0;
                     computeView(origin, ppm);
                     m_panMm -= delta / ppm;
                     clampPan();
-
                     const QPointF instVel = delta / dtSec;
                     m_panVelocityPxPerSec = 0.6 * m_panVelocityPxPerSec + 0.4 * instVel;
                     scheduleSharpRebuild();
                 }
             }
-
             e->accept();
             return true;
         }
@@ -2248,10 +1733,8 @@ bool Canvas::event(QEvent* e) {
         for (int i = 0; i < 3; ++i) {
             m_gestureIds[i] = -1;
         }
-
         resetTouchIds();
 
-        // 2-finger tap = Undo, 3-finger tap = Redo!
         if (e->type() == QEvent::TouchEnd &&
             tapDurationMs < kTapMaxDurationMs && tapMovePx < kTapMaxMovePx &&
             !m_isDrawing && !m_isErasing) {
@@ -2285,7 +1768,6 @@ bool Canvas::event(QEvent* e) {
                 update();
             }
         }
-
         e->accept();
         return true;
     }
