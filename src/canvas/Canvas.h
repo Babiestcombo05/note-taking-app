@@ -63,6 +63,7 @@ public:
     std::vector<Stroke> selectedStrokesCopy() const;
     NoteDocument exportDocument(const QString& title) const;
     void loadDocument(const NoteDocument& doc);
+    void clearDocument();
     qreal zoom() const { return m_zoom; }
     bool isZoomLocked() const { return m_zoomLocked; }
     EraserMode eraserMode() const { return m_eraserMode; }

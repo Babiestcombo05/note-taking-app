@@ -76,6 +76,10 @@ bool renameNote(const QString& oldFilePath, const QString& newTitle, QString& ou
 // Moves a note file (and copies any referenced .assets PDFs) into targetFolderPath.
 bool moveNote(const QString& filePath, const QString& targetFolderPath, QString& outNewFilePath);
 
+// Safely deletes a note file or folder (uses OS Recycle Bin / Trash first, then strips read-only/cloud attrs).
+bool deleteNoteFile(const QString& filePath);
+bool deleteFolder(const QString& folderPath);
+
 // --- Multi-Cloud Sync (OneDrive, Google Drive, Dropbox, iCloud, Custom) & Green-Tick Pinning ---
 enum class CloudProvider {
     None,

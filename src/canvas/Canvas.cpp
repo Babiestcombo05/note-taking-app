@@ -384,6 +384,13 @@ void Canvas::loadDocument(const NoteDocument& doc) {
     update();
 }
 
+void Canvas::clearDocument() {
+    // Release all strokes, images, undo/redo snapshots, and QPdfDocument file handles
+    // so folders/files can be cleanly renamed, moved, or deleted on Windows!
+    loadDocument(NoteDocument{});
+    m_clipboardImage = QImage{};
+}
+
 void Canvas::setLineSnapEnabled(bool enabled) {
     m_lineSnapEnabled = enabled;
     if (!enabled) {

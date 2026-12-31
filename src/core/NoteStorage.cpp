@@ -18,6 +18,7 @@
 #include <QPdfDocumentRenderOptions>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QThread>
 
 #include <algorithm>
 #include <cmath>
@@ -702,6 +703,62 @@ bool moveNote(const QString& filePath, const QString& targetFolderPath, QString&
     QFile::remove(filePath);
     outNewFilePath = destPath;
     return true;
+}
+
+bool deleteNoteFile(const QString& filePath) {
+    if (!QFileInfo::exists(filePath)) {
+        return true;
+    }
+    if (QFile::moveToTrash(filePath)) {
+        return true;
+    }
+#ifdef Q_OS_WIN
+    const std::wstring wpath = QDir::toNativeSeparators(filePath).toStdWString();
+    SetFileAttributesW(wpath.c_str(), FILE_ATTRIBUTE_NORMAL);
+#endif
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (QFile::remove(filePath)) {
+            return true;
+        }
+        QThread::msleep(80);
+    }
+    return !QFileInfo::exists(filePath);
+}
+
+bool deleteFolder(const QString& folderPath) {
+    if (!QDir(folderPath).exists()) {
+        return true;
+    }
+    // 1) Prefer OS Trash / Recycle Bin (handles OneDrive cloud folders cleanly & lets users recover).
+    if (QFile::moveToTrash(folderPath)) {
+        return true;
+    }
+    // 2) Fallback: clear read-only / hidden / pinned attributes recursively and retry.
+#ifdef Q_OS_WIN
+    auto clearAttrs = [](const QString& p) {
+        const std::wstring wpath = QDir::toNativeSeparators(p).toStdWString();
+        const DWORD attrs = GetFileAttributesW(wpath.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES) {
+            DWORD clean = attrs & ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN |
+                                    FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_PINNED);
+            if (clean == 0) clean = FILE_ATTRIBUTE_NORMAL;
+            SetFileAttributesW(wpath.c_str(), clean);
+        }
+    };
+    QDirIterator it(folderPath, QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
+                    QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        clearAttrs(it.next());
+    }
+    clearAttrs(folderPath);
+#endif
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (QDir(folderPath).removeRecursively()) {
+            return true;
+        }
+        QThread::msleep(100);
+    }
+    return !QDir(folderPath).exists();
 }
 
 namespace {

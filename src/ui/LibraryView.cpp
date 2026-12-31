@@ -1831,7 +1831,8 @@ void LibraryView::createFolderIn(const QString& parentFolder) {
     if (!res.accepted) {
         return;
     }
-    const QString cleanName = NoteStorage::sanitizeFileName(res.name);
+    const QString rawName = res.name.trimmed().isEmpty() ? QString("New Folder") : res.name;
+    const QString cleanName = NoteStorage::sanitizeFileName(rawName);
     if (cleanName.isEmpty()) {
         return;
     }
@@ -1916,13 +1917,16 @@ void LibraryView::deleteFolder(const QString& folderPath) {
     const QString name = QFileInfo(folderPath).fileName();
     const auto ans = QMessageBox::question(
         this, "Delete Folder",
-        QString("Delete folder \"%1\" and ALL notes inside it?\n\nThis cannot be undone.").arg(name),
+        QString("Move folder \"%1\" and all notes inside it to the Recycle Bin?").arg(name),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
     if (ans != QMessageBox::Yes) {
         return;
     }
-    if (!QDir(folderPath).removeRecursively()) {
-        QMessageBox::warning(this, "Delete Folder", "Could not delete the folder.");
+    if (!NoteStorage::deleteFolder(folderPath)) {
+        QMessageBox::warning(
+            this, "Delete Folder",
+            "Could not delete the folder because another app (such as OneDrive or File Explorer) "
+            "is currently using a file inside it. Close any open preview and try again.");
         return;
     }
     if (m_filter == ViewFilter::Folder &&
@@ -2335,12 +2339,12 @@ void LibraryView::handleMoveNote(const NoteStorage::NoteSummary& summary) {
 void LibraryView::handleDeleteNote(const NoteStorage::NoteSummary& summary) {
     const auto ans = QMessageBox::question(
         this, "Delete Note",
-        QString("Delete \"%1\"?\n\nThis permanently removes the note file from disk.").arg(summary.title),
+        QString("Move \"%1\" to the Recycle Bin?").arg(summary.title),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
     if (ans != QMessageBox::Yes) {
         return;
     }
-    if (!QFile::remove(summary.filePath)) {
+    if (!NoteStorage::deleteNoteFile(summary.filePath)) {
         QMessageBox::warning(this, "Delete Note", "Could not delete the note file.");
         return;
     }

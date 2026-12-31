@@ -1768,6 +1768,7 @@ void MainWindow::returnToLibrary() {
     if (m_drawerOpen) {
         setDrawerOpen(false);
     }
+    m_canvas->clearDocument();
     m_currentNotePath.clear();
     m_currentNoteTitle.clear();
     m_noteDirty = false;
