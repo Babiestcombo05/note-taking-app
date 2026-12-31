@@ -1922,11 +1922,13 @@ void LibraryView::deleteFolder(const QString& folderPath) {
     if (ans != QMessageBox::Yes) {
         return;
     }
-    if (!NoteStorage::deleteFolder(folderPath)) {
+    QString err;
+    if (!NoteStorage::deleteFolder(folderPath, &err)) {
         QMessageBox::warning(
             this, "Delete Folder",
-            "Could not delete the folder because another app (such as OneDrive or File Explorer) "
-            "is currently using a file inside it. Close any open preview and try again.");
+            err.isEmpty()
+                ? "Could not delete the folder."
+                : QString("Could not delete the folder:\n%1").arg(err));
         return;
     }
     if (m_filter == ViewFilter::Folder &&
@@ -2344,8 +2346,13 @@ void LibraryView::handleDeleteNote(const NoteStorage::NoteSummary& summary) {
     if (ans != QMessageBox::Yes) {
         return;
     }
-    if (!NoteStorage::deleteNoteFile(summary.filePath)) {
-        QMessageBox::warning(this, "Delete Note", "Could not delete the note file.");
+    QString err;
+    if (!NoteStorage::deleteNoteFile(summary.filePath, &err)) {
+        QMessageBox::warning(
+            this, "Delete Note",
+            err.isEmpty()
+                ? "Could not delete the note file."
+                : QString("Could not delete the note file:\n%1").arg(err));
         return;
     }
     refresh();

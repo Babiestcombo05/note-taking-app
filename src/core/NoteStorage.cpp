@@ -32,6 +32,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <shellapi.h>
 #include <tlhelp32.h>
 #ifndef FILE_ATTRIBUTE_PINNED
 #define FILE_ATTRIBUTE_PINNED 0x00080000
@@ -705,60 +706,184 @@ bool moveNote(const QString& filePath, const QString& targetFolderPath, QString&
     return true;
 }
 
-bool deleteNoteFile(const QString& filePath) {
+#ifdef Q_OS_WIN
+namespace {
+QString winErrorText(DWORD err) {
+    if (err == 0) return {};
+    LPWSTR buf = nullptr;
+    const DWORD len = FormatMessageW(
+        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        nullptr, err, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+        reinterpret_cast<LPWSTR>(&buf), 0, nullptr);
+    QString msg = (len > 0 && buf) ? QString::fromWCharArray(buf, static_cast<int>(len)).trimmed()
+                                   : QString("Windows error %1").arg(err);
+    if (buf) LocalFree(buf);
+    return msg;
+}
+
+bool winShellDelete(const QString& path, bool toRecycleBin) {
+    std::wstring wpath = QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath()).toStdWString();
+    while (wpath.size() > 3 && (wpath.back() == L'\\' || wpath.back() == L'/')) {
+        wpath.pop_back();
+    }
+    wpath.push_back(L'\0'); // SHFileOperationW requires double-null-terminated string
+    wpath.push_back(L'\0');
+
+    SHFILEOPSTRUCTW op{};
+    op.wFunc = FO_DELETE;
+    op.pFrom = wpath.c_str();
+    op.fFlags = FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | (toRecycleBin ? FOF_ALLOWUNDO : 0);
+    const int rc = SHFileOperationW(&op);
+    return (rc == 0) && !op.fAnyOperationsAborted;
+}
+
+void winClearRestrictiveAttrs(const std::wstring& wpath) {
+    const DWORD attrs = GetFileAttributesW(wpath.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        return;
+    }
+    DWORD clean = attrs & ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN |
+                            FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_PINNED);
+    if (clean == 0) {
+        clean = FILE_ATTRIBUTE_NORMAL;
+    }
+    SetFileAttributesW(wpath.c_str(), clean);
+}
+
+// Pure Win32 bottom-up recursive delete: closes every FindFirstFileW handle BEFORE deleting,
+// strips ReadOnly/Hidden/Pinned flags, and handles OneDrive CFAPI reparse-point directories!
+bool winDeleteTreeNative(const std::wstring& dirPath, DWORD* outLastErr) {
+    winClearRestrictiveAttrs(dirPath);
+
+    std::vector<std::wstring> childFiles;
+    std::vector<std::wstring> childDirs;
+
+    {
+        WIN32_FIND_DATAW fd{};
+        const std::wstring pattern = dirPath + L"\\*";
+        HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            do {
+                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
+                    continue;
+                }
+                const std::wstring full = dirPath + L"\\" + fd.cFileName;
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                    childDirs.push_back(full);
+                } else {
+                    childFiles.push_back(full);
+                }
+            } while (FindNextFileW(hFind, &fd));
+            FindClose(hFind); // Crucial: release directory handle BEFORE removing anything!
+        }
+    }
+
+    for (const std::wstring& f : childFiles) {
+        winClearRestrictiveAttrs(f);
+        bool ok = false;
+        for (int i = 0; i < 4 && !ok; ++i) {
+            if (DeleteFileW(f.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND) {
+                ok = true;
+            } else {
+                if (outLastErr) *outLastErr = GetLastError();
+                QThread::msleep(60);
+            }
+        }
+        if (!ok) return false;
+    }
+
+    for (const std::wstring& d : childDirs) {
+        if (!winDeleteTreeNative(d, outLastErr)) {
+            return false;
+        }
+    }
+
+    winClearRestrictiveAttrs(dirPath);
+    for (int i = 0; i < 5; ++i) {
+        if (RemoveDirectoryW(dirPath.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND ||
+            GetLastError() == ERROR_PATH_NOT_FOUND) {
+            return true;
+        }
+        if (outLastErr) *outLastErr = GetLastError();
+        QThread::msleep(80);
+    }
+    return false;
+}
+} // namespace
+#endif
+
+bool deleteNoteFile(const QString& filePath, QString* outError) {
     if (!QFileInfo::exists(filePath)) {
         return true;
     }
+#ifdef Q_OS_WIN
+    if (winShellDelete(filePath, true) && !QFileInfo::exists(filePath)) {
+        return true;
+    }
+    const std::wstring wpath = QDir::toNativeSeparators(QFileInfo(filePath).absoluteFilePath()).toStdWString();
+    winClearRestrictiveAttrs(wpath);
+    DWORD lastErr = 0;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (DeleteFileW(wpath.c_str()) || !QFileInfo::exists(filePath)) {
+            return true;
+        }
+        lastErr = GetLastError();
+        QThread::msleep(80);
+    }
+    if (outError) *outError = winErrorText(lastErr);
+    return !QFileInfo::exists(filePath);
+#else
     if (QFile::moveToTrash(filePath)) {
         return true;
     }
-#ifdef Q_OS_WIN
-    const std::wstring wpath = QDir::toNativeSeparators(filePath).toStdWString();
-    SetFileAttributesW(wpath.c_str(), FILE_ATTRIBUTE_NORMAL);
-#endif
     for (int attempt = 0; attempt < 3; ++attempt) {
         if (QFile::remove(filePath)) {
             return true;
         }
         QThread::msleep(80);
     }
+    if (outError) *outError = "Could not delete file.";
     return !QFileInfo::exists(filePath);
+#endif
 }
 
-bool deleteFolder(const QString& folderPath) {
+bool deleteFolder(const QString& folderPath, QString* outError) {
     if (!QDir(folderPath).exists()) {
         return true;
     }
-    // 1) Prefer OS Trash / Recycle Bin (handles OneDrive cloud folders cleanly & lets users recover).
+#ifdef Q_OS_WIN
+    // 1) Try native Windows Shell delete to Recycle Bin (handles OneDrive & accented paths cleanly).
+    if (winShellDelete(folderPath, true) && !QDir(folderPath).exists()) {
+        return true;
+    }
+    // 2) Try direct Windows Shell delete (for cloud/virtual drives without a Recycle Bin).
+    if (winShellDelete(folderPath, false) && !QDir(folderPath).exists()) {
+        return true;
+    }
+    // 3) Pure Win32 bottom-up deleter (clears ReadOnly/Pinned/Hidden & closes all search handles!).
+    std::wstring wpath = QDir::toNativeSeparators(QFileInfo(folderPath).absoluteFilePath()).toStdWString();
+    while (wpath.size() > 3 && (wpath.back() == L'\\' || wpath.back() == L'/')) {
+        wpath.pop_back();
+    }
+    DWORD lastErr = 0;
+    if (winDeleteTreeNative(wpath, &lastErr) || !QDir(folderPath).exists()) {
+        return true;
+    }
+    if (outError) *outError = winErrorText(lastErr);
+    return !QDir(folderPath).exists();
+#else
     if (QFile::moveToTrash(folderPath)) {
         return true;
     }
-    // 2) Fallback: clear read-only / hidden / pinned attributes recursively and retry.
-#ifdef Q_OS_WIN
-    auto clearAttrs = [](const QString& p) {
-        const std::wstring wpath = QDir::toNativeSeparators(p).toStdWString();
-        const DWORD attrs = GetFileAttributesW(wpath.c_str());
-        if (attrs != INVALID_FILE_ATTRIBUTES) {
-            DWORD clean = attrs & ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN |
-                                    FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_PINNED);
-            if (clean == 0) clean = FILE_ATTRIBUTE_NORMAL;
-            SetFileAttributesW(wpath.c_str(), clean);
-        }
-    };
-    QDirIterator it(folderPath, QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
-                    QDirIterator::Subdirectories);
-    while (it.hasNext()) {
-        clearAttrs(it.next());
-    }
-    clearAttrs(folderPath);
-#endif
     for (int attempt = 0; attempt < 3; ++attempt) {
         if (QDir(folderPath).removeRecursively()) {
             return true;
         }
         QThread::msleep(100);
     }
+    if (outError) *outError = "Could not delete folder.";
     return !QDir(folderPath).exists();
+#endif
 }
 
 namespace {

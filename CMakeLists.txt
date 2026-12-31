@@ -62,6 +62,9 @@ endif()
 target_include_directories(NoteApp PRIVATE src)
 
 target_link_libraries(NoteApp PRIVATE Qt6::Widgets Qt6::Pdf)
+if(WIN32)
+    target_link_libraries(NoteApp PRIVATE shell32)
+endif()
 
 # Hide background console window on Windows
 set_target_properties(NoteApp PROPERTIES
