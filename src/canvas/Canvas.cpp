@@ -1,5 +1,6 @@
 #include "canvas/Canvas.h"
 #include "canvas/CanvasRenderer.h"
+#include "core/PdfRenderUtil.h"
 #include "core/ShapeRecognizer.h"
 #include "core/StrokeMath.h"
 
@@ -678,8 +679,7 @@ void Canvas::insertPdfPages(std::shared_ptr<QPdfDocument> pdfDoc, int startPage,
                            std::max(1, qRound(ptSize.height() * baseScale)));
         QPdfDocumentRenderOptions baseOpts;
         baseOpts.setRenderFlags(QPdfDocumentRenderOptions::RenderFlag::Annotations);
-        QImage baseImg = pdfDoc->render(
-            p, basePx, baseOpts, QImage::Format_ARGB32_Premultiplied, Qt::white);
+        QImage baseImg = PdfRenderUtil::renderPageWhite(*pdfDoc, p, basePx, baseOpts);
         if (baseImg.isNull()) {
             continue;
         }
@@ -786,8 +786,7 @@ void Canvas::importPdfAsDocument(std::shared_ptr<QPdfDocument> pdfDoc, int start
                            std::max(1, qRound(ptSize.height() * baseScale)));
         QPdfDocumentRenderOptions baseOpts;
         baseOpts.setRenderFlags(QPdfDocumentRenderOptions::RenderFlag::Annotations);
-        QImage baseImg = pdfDoc->render(
-            p, basePx, baseOpts, QImage::Format_ARGB32_Premultiplied, Qt::white);
+        QImage baseImg = PdfRenderUtil::renderPageWhite(*pdfDoc, p, basePx, baseOpts);
         if (baseImg.isNull()) {
             continue;
         }
@@ -911,10 +910,9 @@ void Canvas::refreshSharpPdfTile(CanvasImage& ci, const QRectF& visWorld, qreal 
     opts.setScaledSize(QSize(rFullW, rFullH));
     opts.setScaledClipRect(clipPx);
 
-    // Crucial: pass Qt::white fillColor so the sharp tile is opaque and never lets
+    // Crucial: opaque white fill so the sharp tile never lets
     // the blurry overview bitmap bleed through behind text or grid lines!
-    QImage tile = ci.pdfDoc->render(
-        ci.pdfPage, clipPx.size(), opts, QImage::Format_ARGB32_Premultiplied, Qt::white);
+    QImage tile = PdfRenderUtil::renderPageWhite(*ci.pdfDoc, ci.pdfPage, clipPx.size(), opts);
     if (!tile.isNull()) {
         ci.hiResTile = std::move(tile);
         ci.hiResLocalRectMm = QRectF(

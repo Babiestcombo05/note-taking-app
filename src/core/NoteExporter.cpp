@@ -1,5 +1,6 @@
 #include "core/NoteExporter.h"
 #include "canvas/CanvasRenderer.h"
+#include "core/PdfRenderUtil.h"
 #include "core/StrokeMath.h"
 
 #include <QBuffer>
@@ -74,8 +75,7 @@ QImage renderSharpImageForExport(const CanvasImage& ci, qreal ppm) {
         const QSize px(std::max(1, qRound(targetW)), std::max(1, qRound(targetH)));
         QPdfDocumentRenderOptions opts;
         opts.setRenderFlags(QPdfDocumentRenderOptions::RenderFlag::Annotations);
-        QImage img = ci.pdfDoc->render(ci.pdfPage, px, opts,
-                                       QImage::Format_ARGB32_Premultiplied, Qt::white);
+        QImage img = PdfRenderUtil::renderPageWhite(*ci.pdfDoc, ci.pdfPage, px, opts);
         if (!img.isNull()) {
             return img;
         }

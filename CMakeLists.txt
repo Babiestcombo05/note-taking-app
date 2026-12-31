@@ -31,6 +31,7 @@ add_executable(NoteApp
     src/core/NoteStorage.cpp
     src/core/NoteExporter.h
     src/core/NoteExporter.cpp
+    src/core/PdfRenderUtil.h
     src/core/AppSettings.h
     src/core/AppSettings.cpp
 
@@ -52,6 +53,10 @@ add_executable(NoteApp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
 )
+
+if(WIN32)
+    target_sources(NoteApp PRIVATE resources/app.rc)
+endif()
 
 # Allow clean includes like #include "core/Types.h" and #include "ui/MainWindow.h"
 target_include_directories(NoteApp PRIVATE src)

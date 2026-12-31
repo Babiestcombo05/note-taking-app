@@ -1,5 +1,6 @@
 #include "core/NoteStorage.h"
 #include "canvas/CanvasRenderer.h"
+#include "core/PdfRenderUtil.h"
 #include "core/StrokeMath.h"
 
 #include <QBuffer>
@@ -8,6 +9,7 @@
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -437,8 +439,7 @@ bool loadNote(const QString& filePath, NoteDocument& outDoc) {
                                    std::max(1, qRound(ptSize.height() * baseScale)));
                 QPdfDocumentRenderOptions baseOpts;
                 baseOpts.setRenderFlags(QPdfDocumentRenderOptions::RenderFlag::Annotations);
-                ci.image = pdfDoc->render(pdfPage, basePx, baseOpts,
-                                          QImage::Format_ARGB32_Premultiplied, Qt::white);
+                ci.image = PdfRenderUtil::renderPageWhite(*pdfDoc, pdfPage, basePx, baseOpts);
                 ci.pdfDoc = pdfDoc;
                 ci.pdfSourcePath = pdfAbs;
                 ci.pdfPage = pdfPage;
@@ -947,6 +948,10 @@ CloudSyncStatus inspectCloudSyncStatus(const QString& folderPath, bool syncEnabl
             const bool isOnlineOnly = (attrs & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_UNPINNED)) != 0;
             st.pinnedLocally = isPinned || !isOnlineOnly;
         }
+    }
+#else
+    if (st.insideCloudDrive && QDir(folderPath).exists()) {
+        st.pinnedLocally = true;
     }
 #endif
 

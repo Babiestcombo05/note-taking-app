@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=NoteApp
+Comment=Handwritten Notes, PDF Studio & Infinite Canvas
+Exec=NoteApp
+Icon=noteapp
+Categories=Office;Education;Graphics;
+Terminal=false
+StartupNotify=true

@@ -1,35 +1,45 @@
-# NoteApp (v0.1.0-beta)
+# NoteApp
 
-A native C++ / Qt 6 note-taking app designed specifically for Windows 2-in-1 laptops and styluses.
+A fast, native **C++20 / Qt 6** handwritten note-taking & PDF studio designed for 2-in-1 laptops, tablets, and desktops on **Windows** and **Linux**.
 
-## Features (Beta v0.1.0)
-- **Pressure-sensitive stylus ink** with smooth variable-width strokes and pixel-locked HiDPI offscreen caching (`QPixmap`)
-- **Smart palm rejection** (pen-proximity cooldown, contact-size filtering, and ignoring synthesized touch clicks)
-- **Touch navigation** across all paper modes: 1-finger free pan with smooth momentum braking & tap-to-stop, 2-finger ID-tracked pinch-to-zoom, wheel/trackpad zoom & pan
-- **Brand-agnostic stylus button customization** (works with Lenovo, HP, Surface, Dell, Wacom, etc.) with **Detect** button and **single-press toggle** mode
-- **Paper modes & patterns:** A4, Custom size (mm + presets), `Infinite (↓ ← →)`, and full `Infinite Canvas` — with Lined, Grid, Dotted, and Blank backgrounds
-- **Zoom Lock & Save Zoom** persisted across launches via `QSettings`
-- **Floating pill toolbar** (`Pen | Eraser | Lasso | Mini`) dockable at Top, Bottom, Left, or Right + customizable mini bar
-- **Saved Pen Badges** along the left side (colored circles showing pen nib & size)
-- **3 Eraser modes:** Whole Stroke, Partial (analytic segment–circle splitting), and Lasso Erase — with customizable radius
-- **Separate Lasso Select & Move tool** (circle strokes to drag them around, `Delete` to remove)
-- **Undo / Redo** (`Ctrl+Z` / `Ctrl+Y`, plus **2-finger tap = Undo**, **3-finger tap = Redo**)
-- **True full-screen mode** (`F11` / `Esc` + top-right round button) and right-side scrollable **Settings** drawer (Gear button)
+---
 
-## Build & Run (Windows + MSYS2 UCRT64)
-```bash
-# Configure Release build (once)
-cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
+## Download (No Terminal Needed!)
 
-# Compile
-cmake --build build-release
+| Platform | Download | How to Run |
+| :--- | :--- | :--- |
+| **Windows 10 / 11 (64-bit)** | [**Download NoteApp-Windows-x64.zip**](https://github.com/Babiestcombo05/note-taking-app/releases/latest/download/NoteApp-Windows-x64.zip) | Right-click ZIP → **Extract All…** → double-click **`NoteApp.exe`** |
+| **Linux (x86_64 AppImage)** | [**Download NoteApp-Linux-x86_64.AppImage**](https://github.com/Babiestcombo05/note-taking-app/releases/latest/download/NoteApp-Linux-x86_64.AppImage) | Right-click → **Properties** → enable **Executable as Program** → double-click |
 
-# Run
-./build-release/NoteApp.exe
-```
+> You can also browse all versions on the [**Releases page**](https://github.com/Babiestcombo05/note-taking-app/releases).
 
-## Planned Next Steps
-- Notebooks, folders, and local-first saving (OneDrive-ready)
-- PDF import & annotation + PDF/PNG export
-- Shape snapping & LaTeX math blocks
-- Synced audio recording
+---
+
+## Features
+
+- **Visual Library & Folders:** GoodNotes-style shelf with 3D-tabbed folders, 12 vector folder symbols, custom cover images for both folders and notebooks, and **drag-and-drop** moving.
+- **Local-First & Cloud Sync:** Real OS folders and `.noteapp` files with built-in sync setup for **OneDrive, Google Drive, Dropbox, iCloud, or custom cloud folders** (including Windows green-tick offline pinning).
+- **Smooth Stylus & Touch Input:** Palm rejection, Stylus / Ballpoint / Fountain pens, Dashed & Dotted strokes, adjustable Pressure Sensitivity & Stabilization, bottom-layer Highlighter/Marker, 3-mode Eraser (Stroke / Partial / Lasso), Laser Pointer, and custom Stickers.
+- **Smart Shape Recognition:** Draw and hold to snap perfect straight lines (with angle readout), circles, ellipses, rectangles, squares, triangles, pentagons, and hexagons — resizable & rotatable with Lasso.
+- **PDF Studio & Multi-Format Export:**
+  - Import PDFs at **Exact PDF size**, with **Extra writing space next to the PDF** (Right / Left / Both sides), or on an **Infinite Canvas** with razor-sharp zoom-adaptive rendering and magnetic page alignment.
+  - Customize **Infinite Canvas direction locks** (block any combination of Top, Bottom, Left, Right).
+  - Export any note to **PDF, PNG, JPEG, WebP, or SVG**.
+- **Gestures & Shortcuts:** 1-finger inertial pan, 2-finger pinch zoom, 2-finger tap Undo, 3-finger tap Redo, `F11` Full Screen, and brand-agnostic stylus button customization.
+
+---
+
+## Building from Source (Optional, for Developers)
+
+- **Requirements:** CMake ≥ 3.21, Ninja, C++20 compiler, Qt 6 (`Widgets`, `Pdf`, `Svg`).
+- **Windows (MSYS2 UCRT64):**
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File scripts\package_windows.ps1
+  ```
+- **Linux (Ubuntu / Debian):**
+  ```bash
+  sudo apt install cmake ninja-build g++ qt6-base-dev qt6-pdf-dev qt6-svg-dev
+  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+  cmake --build build
+  ./build/NoteApp
+  ```

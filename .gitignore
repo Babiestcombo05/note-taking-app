@@ -1,6 +1,7 @@
 build/
 build-release/
 build-*/
+dist/
 .vs/
 .vscode/
 *.user
