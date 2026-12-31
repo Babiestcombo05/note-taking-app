@@ -125,6 +125,7 @@ bool splitStrokeByCircle(const Stroke& stroke, const QPointF& center,
     current.penType = stroke.penType;
     current.pressureSensitivity = stroke.pressureSensitivity;
     current.markerShape = stroke.markerShape;
+    current.lineStyle = stroke.lineStyle;
 
     auto flushFragment = [&]() {
         if (!current.points.empty()) {
@@ -136,6 +137,7 @@ bool splitStrokeByCircle(const Stroke& stroke, const QPointF& center,
             current.penType = stroke.penType;
             current.pressureSensitivity = stroke.pressureSensitivity;
             current.markerShape = stroke.markerShape;
+            current.lineStyle = stroke.lineStyle;
         }
     };
 

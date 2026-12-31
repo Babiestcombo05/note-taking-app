@@ -12,6 +12,14 @@ class AppSettings {
 public:
     AppSettings();
 
+    // Storage root (real folders + .noteapp files, OneDrive-friendly)
+    QString storageRoot() const;
+    void setStorageRoot(const QString& path);
+    bool oneDriveSyncEnabled() const;
+    void setOneDriveSyncEnabled(bool enabled);
+    QString localFallbackRoot() const;
+    void setLocalFallbackRoot(const QString& path);
+
     // View / Zoom
     qreal savedZoom() const;
     void setSavedZoom(qreal zoom);
@@ -29,6 +37,8 @@ public:
     void setPressureSensitivity(qreal sensitivity);
     qreal stabilization() const;
     void setStabilization(qreal stabilization);
+    LineStyle penLineStyle() const;
+    void setPenLineStyle(LineStyle style);
     QList<PenPreset> penPresets() const;
     void setPenPresets(const QList<PenPreset>& presets);
 
@@ -49,6 +59,24 @@ public:
     void setEraserMode(EraserMode mode);
     qreal eraserRadiusMm() const;
     void setEraserRadiusMm(qreal radiusMm);
+
+    // Laser pointer
+    QColor laserColor() const;
+    void setLaserColor(const QColor& color);
+    int laserHoldMs() const;
+    void setLaserHoldMs(int ms);
+
+    // Paper appearance
+    QColor paperBgColor() const;
+    void setPaperBgColor(const QColor& color);
+    QColor patternColor() const;
+    void setPatternColor(const QColor& color);
+
+    // Drawing gestures
+    bool lineSnapEnabled() const;
+    void setLineSnapEnabled(bool enabled);
+    int lineSnapHoldMs() const;
+    void setLineSnapHoldMs(int ms);
 
     // Toolbar layout
     BarEdge barEdge() const;

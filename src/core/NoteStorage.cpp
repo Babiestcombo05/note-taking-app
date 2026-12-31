@@ -1,0 +1,1003 @@
+#include "core/NoteStorage.h"
+#include "canvas/CanvasRenderer.h"
+#include "core/StrokeMath.h"
+
+#include <QBuffer>
+#include <QCryptographicHash>
+#include <QDir>
+#include <QDirIterator>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QPainter>
+#include <QPdfDocument>
+#include <QPdfDocumentRenderOptions>
+#include <QRegularExpression>
+#include <QSaveFile>
+
+#include <algorithm>
+#include <cmath>
+#include <map>
+
+#ifdef Q_OS_WIN
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <tlhelp32.h>
+#ifndef FILE_ATTRIBUTE_PINNED
+#define FILE_ATTRIBUTE_PINNED 0x00080000
+#endif
+#ifndef FILE_ATTRIBUTE_UNPINNED
+#define FILE_ATTRIBUTE_UNPINNED 0x00100000
+#endif
+#ifndef FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+#define FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS 0x00400000
+#endif
+#endif
+
+namespace {
+QJsonObject strokeToJson(const Stroke& s) {
+    QJsonObject obj;
+    obj["c"] = s.color.name();
+    obj["w"] = s.baseWidth;
+    obj["t"] = static_cast<int>(s.penType);
+    obj["ps"] = s.pressureSensitivity;
+    obj["ms"] = static_cast<int>(s.markerShape);
+    obj["ls"] = static_cast<int>(s.lineStyle);
+    if (s.shapeKind != StrokeShapeKind::Freehand) {
+        obj["sk"] = static_cast<int>(s.shapeKind);
+        if (s.shapeKind == StrokeShapeKind::Rectangle || s.shapeKind == StrokeShapeKind::Ellipse) {
+            obj["cx"] = s.shapeCenterMm.x();
+            obj["cy"] = s.shapeCenterMm.y();
+            obj["hw"] = s.shapeHalfW;
+            obj["hh"] = s.shapeHalfH;
+            obj["ang"] = s.shapeAngleRad;
+        }
+    }
+    QJsonArray pts;
+    for (const StrokePoint& pt : s.points) {
+        QJsonArray p;
+        p.append(std::round(pt.pos.x() * 1000.0) / 1000.0);
+        p.append(std::round(pt.pos.y() * 1000.0) / 1000.0);
+        p.append(std::round(pt.pressure * 1000.0) / 1000.0);
+        pts.append(p);
+    }
+    obj["pts"] = pts;
+    return obj;
+}
+
+Stroke strokeFromJson(const QJsonObject& obj) {
+    Stroke s;
+    const QColor c(obj["c"].toString("#1F2937"));
+    s.color = c.isValid() ? c : QColor("#1F2937");
+    s.baseWidth = std::clamp(obj["w"].toDouble(0.65), 0.15, 12.0);
+    s.penType = static_cast<PenType>(std::clamp(obj["t"].toInt(0), 0, 3));
+    s.pressureSensitivity = std::clamp(obj["ps"].toDouble(0.5), 0.0, 1.0);
+    s.markerShape = static_cast<MarkerShape>(std::clamp(obj["ms"].toInt(1), 0, 2));
+    s.lineStyle = static_cast<LineStyle>(std::clamp(obj["ls"].toInt(0), 0, 2));
+    s.shapeKind = static_cast<StrokeShapeKind>(std::clamp(obj["sk"].toInt(0), 0, 3));
+    if (s.shapeKind == StrokeShapeKind::Rectangle || s.shapeKind == StrokeShapeKind::Ellipse) {
+        s.shapeCenterMm = QPointF(obj["cx"].toDouble(), obj["cy"].toDouble());
+        s.shapeHalfW = obj["hw"].toDouble();
+        s.shapeHalfH = obj["hh"].toDouble();
+        s.shapeAngleRad = obj["ang"].toDouble();
+    }
+    const QJsonArray pts = obj["pts"].toArray();
+    s.points.reserve(static_cast<size_t>(pts.size()));
+    for (const QJsonValue& v : pts) {
+        const QJsonArray p = v.toArray();
+        if (p.size() >= 3) {
+            s.points.push_back(StrokePoint{QPointF(p[0].toDouble(), p[1].toDouble()),
+                                           std::clamp(p[2].toDouble(0.5), 0.0, 1.0)});
+        }
+    }
+    StrokeMath::recomputeBounds(s);
+    return s;
+}
+
+QString ensurePdfAssetInFolder(const QString& noteDirPath, const QString& sourcePdfPath) {
+    if (sourcePdfPath.isEmpty()) {
+        return {};
+    }
+    QDir noteDir(noteDirPath);
+    QFileInfo srcInfo(sourcePdfPath);
+    if (!srcInfo.exists()) {
+        // Might already be a relative path inside noteDir!
+        const QString resolved = noteDir.filePath(sourcePdfPath);
+        if (QFileInfo::exists(resolved)) {
+            return QDir::cleanPath(noteDir.relativeFilePath(resolved));
+        }
+        return {};
+    }
+
+    const QString assetsDirPath = noteDir.filePath(".assets");
+    QDir().mkpath(assetsDirPath);
+
+    // If source is already inside this folder's .assets, reuse it directly.
+    const QString cleanSrc = QDir::cleanPath(srcInfo.absoluteFilePath());
+    const QString cleanAssets = QDir::cleanPath(QFileInfo(assetsDirPath).absoluteFilePath());
+    if (cleanSrc.startsWith(cleanAssets + "/", Qt::CaseInsensitive)) {
+        return ".assets/" + srcInfo.fileName();
+    }
+
+    // Hash file size + path/first bytes for stable deduplicated asset filename.
+    QCryptographicHash hash(QCryptographicHash::Sha1);
+    QFile f(cleanSrc);
+    if (f.open(QIODevice::ReadOnly)) {
+        hash.addData(f.read(65536));
+        hash.addData(QByteArray::number(f.size()));
+    } else {
+        hash.addData(cleanSrc.toUtf8());
+    }
+    const QString shortHash = QString::fromLatin1(hash.result().toHex().left(10));
+    const QString safeBase = NoteStorage::sanitizeFileName(srcInfo.completeBaseName()).left(32);
+    const QString assetRel = QString(".assets/%1_%2.pdf").arg(safeBase, shortHash);
+    const QString assetAbs = noteDir.filePath(assetRel);
+
+    if (!QFileInfo::exists(assetAbs)) {
+        QFile::copy(cleanSrc, assetAbs);
+    }
+    return assetRel;
+}
+
+QByteArray renderThumbnailPng(const NoteDocument& doc) {
+    constexpr int w = 240;
+    constexpr int h = 280;
+    QImage img(w, h, QImage::Format_ARGB32_Premultiplied);
+    img.fill(doc.paperBgColor);
+
+    QPainter p(&img);
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    // Determine content viewport to preview cleanly.
+    QRectF contentBox;
+    bool hasContent = false;
+    for (const Stroke& s : doc.strokes) {
+        const QRectF b = StrokeMath::paddedBoundsMm(s);
+        contentBox = hasContent ? contentBox.united(b) : b;
+        hasContent = true;
+    }
+    for (const CanvasImage& ci : doc.images) {
+        const qreal d = std::hypot(ci.halfW, ci.halfH);
+        const QRectF b(ci.centerMm.x() - d, ci.centerMm.y() - d, d * 2.0, d * 2.0);
+        contentBox = hasContent ? contentBox.united(b) : b;
+        hasContent = true;
+    }
+
+    QRectF viewMm;
+    if (hasContent && !contentBox.isEmpty()) {
+        // Frame the top/first region cleanly rather than shrinking huge infinite notes to specks.
+        const qreal maxSpanW = std::min(std::max(contentBox.width() * 1.18, 120.0), 260.0);
+        const qreal maxSpanH = maxSpanW * (static_cast<qreal>(h) / w);
+        const qreal left = contentBox.center().x() - maxSpanW * 0.5;
+        const qreal top = contentBox.top() - 8.0;
+        viewMm = QRectF(left, top, maxSpanW, maxSpanH);
+    } else {
+        viewMm = QRectF(0.0, 0.0, 160.0, 160.0 * (static_cast<qreal>(h) / w));
+    }
+
+    const qreal ppm = w / std::max(1.0, viewMm.width());
+    const QPointF origin = -viewMm.topLeft() * ppm;
+
+    CanvasRenderer::drawPattern(p, PaperMode::Infinite, doc.paperPattern, origin, ppm,
+                                viewMm, doc.pageWidthMm, doc.pageHeightMm, false, doc.patternColor);
+
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    for (const CanvasImage& ci : doc.images) {
+        if (ci.image.isNull()) continue;
+        p.save();
+        p.translate(origin + ci.centerMm * ppm);
+        p.rotate(ci.angleRad * (180.0 / 3.14159265358979323846));
+        const QRectF dst(-ci.halfW * ppm, -ci.halfH * ppm, ci.halfW * 2.0 * ppm, ci.halfH * 2.0 * ppm);
+        p.drawImage(dst, ci.image);
+        p.restore();
+    }
+
+    for (const Stroke& s : doc.strokes) {
+        if (s.penType == PenType::Highlighter && viewMm.intersects(StrokeMath::paddedBoundsMm(s))) {
+            CanvasRenderer::drawStroke(p, s, origin, ppm);
+        }
+    }
+    for (const Stroke& s : doc.strokes) {
+        if (s.penType != PenType::Highlighter && viewMm.intersects(StrokeMath::paddedBoundsMm(s))) {
+            CanvasRenderer::drawStroke(p, s, origin, ppm);
+        }
+    }
+
+    QByteArray bytes;
+    QBuffer buf(&bytes);
+    buf.open(QIODevice::WriteOnly);
+    img.save(&buf, "PNG");
+    return bytes;
+}
+
+QString encodeCoverImageBase64(const QImage& source, int maxW, int maxH) {
+    if (source.isNull()) {
+        return {};
+    }
+    QImage scaled = source;
+    if (scaled.width() > maxW || scaled.height() > maxH) {
+        scaled = scaled.scaled(maxW, maxH, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    }
+    // Flatten onto white before JPEG compression so transparent PNGs never turn black.
+    QImage flat(scaled.size(), QImage::Format_RGB32);
+    flat.fill(Qt::white);
+    {
+        QPainter p(&flat);
+        p.drawImage(0, 0, scaled);
+    }
+    QByteArray bytes;
+    QBuffer buf(&bytes);
+    buf.open(QIODevice::WriteOnly);
+    flat.save(&buf, "JPEG", 90);
+    return QString::fromLatin1(bytes.toBase64());
+}
+} // namespace
+
+namespace NoteStorage {
+
+bool ensureRootExists(const QString& rootPath) {
+    return QDir().mkpath(rootPath);
+}
+
+QString sanitizeFileName(const QString& name) {
+    QString s = name.trimmed();
+    s.replace(QRegularExpression(R"([\\/:*?"<>|])"), "_");
+    while (s.endsWith('.')) {
+        s.chop(1);
+    }
+    return s.isEmpty() ? QString("Untitled Note") : s;
+}
+
+QString uniqueNotePath(const QString& folderPath, const QString& desiredTitle) {
+    QDir dir(folderPath);
+    dir.mkpath(".");
+    const QString base = sanitizeFileName(desiredTitle);
+    QString candidate = dir.filePath(base + kNoteExtension);
+    int suffix = 2;
+    while (QFileInfo::exists(candidate)) {
+        candidate = dir.filePath(QString("%1 (%2)%3").arg(base).arg(suffix).arg(kNoteExtension));
+        ++suffix;
+    }
+    return candidate;
+}
+
+bool saveNote(const QString& filePath, const NoteDocument& doc) {
+    const QFileInfo fi(filePath);
+    QDir().mkpath(fi.absolutePath());
+
+    QJsonObject root;
+    root["version"] = 1;
+    root["title"] = doc.title.isEmpty() ? fi.completeBaseName() : doc.title;
+    root["updatedAt"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+    root["paperMode"] = static_cast<int>(doc.paperMode);
+    root["paperPattern"] = static_cast<int>(doc.paperPattern);
+    root["pageWidthMm"] = doc.pageWidthMm;
+    root["pageHeightMm"] = doc.pageHeightMm;
+    root["lockTop"] = doc.infiniteLock.blockTop;
+    root["lockBottom"] = doc.infiniteLock.blockBottom;
+    root["lockLeft"] = doc.infiniteLock.blockLeft;
+    root["lockRight"] = doc.infiniteLock.blockRight;
+    root["paperBgColor"] = doc.paperBgColor.name();
+    root["patternColor"] = doc.patternColor.name();
+    root["zoom"] = doc.zoom;
+    root["panX"] = doc.panMm.x();
+    root["panY"] = doc.panMm.y();
+    root["thumb"] = QString::fromLatin1(renderThumbnailPng(doc).toBase64());
+    if (!doc.coverImage.isNull()) {
+        root["cover"] = encodeCoverImageBase64(doc.coverImage, 440, 580);
+    }
+
+    QJsonArray strokesArr;
+    for (const Stroke& s : doc.strokes) {
+        if (!s.points.empty()) {
+            strokesArr.append(strokeToJson(s));
+        }
+    }
+    root["strokes"] = strokesArr;
+
+    QJsonArray imagesArr;
+    for (const CanvasImage& ci : doc.images) {
+        QJsonObject imgObj;
+        imgObj["cx"] = ci.centerMm.x();
+        imgObj["cy"] = ci.centerMm.y();
+        imgObj["hw"] = ci.halfW;
+        imgObj["hh"] = ci.halfH;
+        imgObj["ang"] = ci.angleRad;
+
+        if (ci.pdfDoc && ci.pdfPage >= 0 && !ci.pdfSourcePath.isEmpty()) {
+            const QString assetRel = ensurePdfAssetInFolder(fi.absolutePath(), ci.pdfSourcePath);
+            if (!assetRel.isEmpty()) {
+                imgObj["pdfAsset"] = assetRel;
+                imgObj["pdfPage"] = ci.pdfPage;
+                imagesArr.append(imgObj);
+                continue;
+            }
+        }
+        if (!ci.image.isNull()) {
+            QByteArray pngBytes;
+            QBuffer buf(&pngBytes);
+            buf.open(QIODevice::WriteOnly);
+            ci.image.save(&buf, "PNG");
+            imgObj["png"] = QString::fromLatin1(pngBytes.toBase64());
+            imagesArr.append(imgObj);
+        }
+    }
+    root["images"] = imagesArr;
+
+    QSaveFile out(filePath);
+    if (!out.open(QIODevice::WriteOnly)) {
+        return false;
+    }
+    out.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+    const bool committed = out.commit();
+    if (committed && detectProviderForPath(filePath) != CloudProvider::None) {
+        pinPathForCloudSync(filePath, false);
+    }
+    return committed;
+}
+
+bool loadNote(const QString& filePath, NoteDocument& outDoc) {
+    QFile f(filePath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    const QJsonDocument jdoc = QJsonDocument::fromJson(f.readAll());
+    if (!jdoc.isObject()) {
+        return false;
+    }
+    const QJsonObject root = jdoc.object();
+    const QFileInfo fi(filePath);
+    const QDir noteDir(fi.absolutePath());
+
+    outDoc = NoteDocument{};
+    outDoc.title = root["title"].toString(fi.completeBaseName());
+    outDoc.paperMode = static_cast<PaperMode>(std::clamp(root["paperMode"].toInt(2), 0, 3));
+    outDoc.paperPattern = static_cast<PaperPattern>(std::clamp(root["paperPattern"].toInt(1), 0, 3));
+    outDoc.pageWidthMm = std::clamp(root["pageWidthMm"].toDouble(210.0), 50.0, 2000.0);
+    outDoc.pageHeightMm = std::clamp(root["pageHeightMm"].toDouble(297.0), 50.0, 2000.0);
+    if (root.contains("lockTop") || root.contains("lockBottom") ||
+        root.contains("lockLeft") || root.contains("lockRight")) {
+        outDoc.infiniteLock.blockTop = root["lockTop"].toBool(false);
+        outDoc.infiniteLock.blockBottom = root["lockBottom"].toBool(false);
+        outDoc.infiniteLock.blockLeft = root["lockLeft"].toBool(false);
+        outDoc.infiniteLock.blockRight = root["lockRight"].toBool(false);
+    } else {
+        // Backwards compatibility with older HalfInfinite / Infinite files
+        outDoc.infiniteLock.blockTop = (outDoc.paperMode == PaperMode::HalfInfinite);
+        outDoc.infiniteLock.blockBottom = false;
+        outDoc.infiniteLock.blockLeft = false;
+        outDoc.infiniteLock.blockRight = false;
+    }
+    const QColor bg(root["paperBgColor"].toString("#FFFFFF"));
+    const QColor pat(root["patternColor"].toString("#D0DCEB"));
+    outDoc.paperBgColor = bg.isValid() ? bg : QColor("#FFFFFF");
+    outDoc.patternColor = pat.isValid() ? pat : QColor("#D0DCEB");
+    outDoc.zoom = std::clamp(root["zoom"].toDouble(1.0), 0.25, 8.0);
+    outDoc.panMm = QPointF(root["panX"].toDouble(0.0), root["panY"].toDouble(-1e6));
+    const QString coverB64 = root["cover"].toString();
+    if (!coverB64.isEmpty()) {
+        QImage cov;
+        if (cov.loadFromData(QByteArray::fromBase64(coverB64.toLatin1()))) {
+            outDoc.coverImage = std::move(cov);
+        }
+    }
+
+    const QJsonArray strokesArr = root["strokes"].toArray();
+    outDoc.strokes.reserve(static_cast<size_t>(strokesArr.size()));
+    for (const QJsonValue& v : strokesArr) {
+        Stroke s = strokeFromJson(v.toObject());
+        if (!s.points.empty()) {
+            outDoc.strokes.push_back(std::move(s));
+        }
+    }
+
+    // Share one QPdfDocument instance per PDF asset path across all pasted pages.
+    std::map<QString, std::shared_ptr<QPdfDocument>> loadedPdfs;
+    const QJsonArray imagesArr = root["images"].toArray();
+    outDoc.images.reserve(static_cast<size_t>(imagesArr.size()));
+
+    for (const QJsonValue& v : imagesArr) {
+        const QJsonObject obj = v.toObject();
+        CanvasImage ci;
+        ci.centerMm = QPointF(obj["cx"].toDouble(), obj["cy"].toDouble());
+        ci.halfW = std::max(5.0, obj["hw"].toDouble(40.0));
+        ci.halfH = std::max(5.0, obj["hh"].toDouble(30.0));
+        ci.angleRad = obj["ang"].toDouble(0.0);
+
+        const QString pdfRel = obj["pdfAsset"].toString();
+        const int pdfPage = obj["pdfPage"].toInt(-1);
+        if (!pdfRel.isEmpty() && pdfPage >= 0) {
+            const QString pdfAbs = QDir::cleanPath(noteDir.filePath(pdfRel));
+            auto it = loadedPdfs.find(pdfAbs);
+            std::shared_ptr<QPdfDocument> pdfDoc;
+            if (it != loadedPdfs.end()) {
+                pdfDoc = it->second;
+            } else {
+                auto candidate = std::make_shared<QPdfDocument>();
+                if (candidate->load(pdfAbs) == QPdfDocument::Error::None && candidate->pageCount() > 0) {
+                    pdfDoc = candidate;
+                }
+                loadedPdfs[pdfAbs] = pdfDoc;
+            }
+            if (pdfDoc && pdfPage < pdfDoc->pageCount()) {
+                const QSizeF ptSize = pdfDoc->pagePointSize(pdfPage);
+                qreal baseScale = 2.0;
+                const qreal maxPt = std::max(ptSize.width(), ptSize.height());
+                if (maxPt * baseScale > 1400.0) {
+                    baseScale = 1400.0 / std::max(1.0, maxPt);
+                }
+                const QSize basePx(std::max(1, qRound(ptSize.width() * baseScale)),
+                                   std::max(1, qRound(ptSize.height() * baseScale)));
+                QPdfDocumentRenderOptions baseOpts;
+                baseOpts.setRenderFlags(QPdfDocumentRenderOptions::RenderFlag::Annotations);
+                ci.image = pdfDoc->render(pdfPage, basePx, baseOpts,
+                                          QImage::Format_ARGB32_Premultiplied, Qt::white);
+                ci.pdfDoc = pdfDoc;
+                ci.pdfSourcePath = pdfAbs;
+                ci.pdfPage = pdfPage;
+                if (!ci.image.isNull()) {
+                    outDoc.images.push_back(std::move(ci));
+                }
+            }
+            continue;
+        }
+
+        const QString pngB64 = obj["png"].toString();
+        if (!pngB64.isEmpty()) {
+            QImage img;
+            if (img.loadFromData(QByteArray::fromBase64(pngB64.toLatin1()), "PNG")) {
+                ci.image = std::move(img);
+                outDoc.images.push_back(std::move(ci));
+            }
+        }
+    }
+    return true;
+}
+
+NoteSummary readNoteSummary(const QString& filePath) {
+    NoteSummary sum;
+    const QFileInfo fi(filePath);
+    sum.filePath = QDir::cleanPath(fi.absoluteFilePath());
+    sum.folderPath = QDir::cleanPath(fi.absolutePath());
+    sum.title = fi.completeBaseName();
+    sum.modifiedAt = fi.lastModified();
+
+    QFile f(filePath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return sum;
+    }
+    const QJsonDocument jdoc = QJsonDocument::fromJson(f.readAll());
+    if (!jdoc.isObject()) {
+        return sum;
+    }
+    const QJsonObject root = jdoc.object();
+    const QString t = root["title"].toString().trimmed();
+    if (!t.isEmpty()) {
+        sum.title = t;
+    }
+    const QColor bg(root["paperBgColor"].toString("#FFFFFF"));
+    const QColor pat(root["patternColor"].toString("#D0DCEB"));
+    if (bg.isValid()) sum.paperBgColor = bg;
+    if (pat.isValid()) sum.patternColor = pat;
+    sum.paperMode = static_cast<PaperMode>(std::clamp(root["paperMode"].toInt(2), 0, 3));
+    sum.paperPattern = static_cast<PaperPattern>(std::clamp(root["paperPattern"].toInt(1), 0, 3));
+
+    const QJsonArray imgs = root["images"].toArray();
+    for (const QJsonValue& v : imgs) {
+        if (!v.toObject()["pdfAsset"].toString().isEmpty()) {
+            sum.hasPdf = true;
+            break;
+        }
+    }
+
+    const QString thumbB64 = root["thumb"].toString();
+    if (!thumbB64.isEmpty()) {
+        QPixmap pm;
+        if (pm.loadFromData(QByteArray::fromBase64(thumbB64.toLatin1()))) {
+            sum.thumbnail = pm;
+        }
+    }
+    const QString coverB64 = root["cover"].toString();
+    if (!coverB64.isEmpty()) {
+        QPixmap pm;
+        if (pm.loadFromData(QByteArray::fromBase64(coverB64.toLatin1()))) {
+            sum.coverImage = pm;
+        }
+    }
+    return sum;
+}
+
+bool setNoteCover(const QString& filePath, const QImage& coverImage) {
+    QFile f(filePath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    const QJsonDocument jdoc = QJsonDocument::fromJson(f.readAll());
+    f.close();
+    if (!jdoc.isObject()) {
+        return false;
+    }
+    QJsonObject root = jdoc.object();
+    if (coverImage.isNull()) {
+        root.remove("cover");
+    } else {
+        root["cover"] = encodeCoverImageBase64(coverImage, 440, 580);
+    }
+
+    QSaveFile out(filePath);
+    if (!out.open(QIODevice::WriteOnly)) {
+        return false;
+    }
+    out.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+    const bool committed = out.commit();
+    if (committed && detectProviderForPath(filePath) != CloudProvider::None) {
+        pinPathForCloudSync(filePath, false);
+    }
+    return committed;
+}
+
+FolderMeta readFolderMeta(const QString& folderPath) {
+    FolderMeta meta;
+    const QFileInfo fi(folderPath);
+    meta.folderPath = QDir::cleanPath(fi.absoluteFilePath());
+    meta.name = fi.fileName();
+
+    // Pick a tasteful deterministic default accent color if none saved yet.
+    static const QList<QColor> kPalette = {
+        QColor("#2563EB"), QColor("#EA580C"), QColor("#059669"),
+        QColor("#7C3AED"), QColor("#0284C7"), QColor("#E11D48")
+    };
+    const uint h = qHash(meta.name.toLower());
+    meta.color = kPalette[static_cast<int>(h % static_cast<uint>(kPalette.size()))];
+
+    // Count direct notes & subfolders cleanly.
+    QDir dir(meta.folderPath);
+    if (dir.exists()) {
+        meta.noteCount = dir.entryList(QStringList{"*" + QString(kNoteExtension)}, QDir::Files).size();
+        meta.subfolderCount = listSubfolders(meta.folderPath).size();
+    }
+
+    const QString metaPath = dir.filePath(kFolderMetaFile);
+    QFile f(metaPath);
+    if (f.open(QIODevice::ReadOnly)) {
+        const QJsonDocument jdoc = QJsonDocument::fromJson(f.readAll());
+        if (jdoc.isObject()) {
+            const QJsonObject obj = jdoc.object();
+            const QString sym = obj["symbol"].toString().trimmed();
+            if (!sym.isEmpty()) {
+                meta.symbol = sym;
+            }
+            const QColor col(obj["color"].toString());
+            if (col.isValid()) {
+                meta.color = col;
+            }
+            const QString covB64 = obj["cover"].toString();
+            if (!covB64.isEmpty()) {
+                QPixmap pm;
+                if (pm.loadFromData(QByteArray::fromBase64(covB64.toLatin1()))) {
+                    meta.coverImage = pm;
+                }
+            }
+        }
+    }
+    return meta;
+}
+
+bool saveFolderMeta(const QString& folderPath, const QString& symbol,
+                    const QColor& color, const QImage& coverImage) {
+    QDir dir(folderPath);
+    if (!dir.exists()) {
+        return false;
+    }
+    QJsonObject obj;
+    obj["symbol"] = symbol.isEmpty() ? QString("folder") : symbol;
+    obj["color"] = color.isValid() ? color.name() : QString("#2563EB");
+    if (!coverImage.isNull()) {
+        obj["cover"] = encodeCoverImageBase64(coverImage, 480, 380);
+    }
+
+    const QString metaPath = dir.filePath(kFolderMetaFile);
+    QSaveFile out(metaPath);
+    if (!out.open(QIODevice::WriteOnly)) {
+        return false;
+    }
+    out.write(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+    const bool ok = out.commit();
+    if (ok && detectProviderForPath(metaPath) != CloudProvider::None) {
+        pinPathForCloudSync(metaPath, false);
+    }
+    return ok;
+}
+
+QList<NoteSummary> listNotes(const QString& folderPath, bool recursive) {
+    QList<NoteSummary> list;
+    QDir root(folderPath);
+    if (!root.exists()) {
+        return list;
+    }
+
+    const QDirIterator::IteratorFlags flags =
+        recursive ? QDirIterator::Subdirectories : QDirIterator::NoIteratorFlags;
+    QDirIterator it(folderPath, QStringList{"*" + QString(kNoteExtension)}, QDir::Files, flags);
+    while (it.hasNext()) {
+        const QString path = it.next();
+        if (path.contains("/.assets/") || path.contains("\\.assets\\")) {
+            continue;
+        }
+        list.append(readNoteSummary(path));
+    }
+
+    std::sort(list.begin(), list.end(), [](const NoteSummary& a, const NoteSummary& b) {
+        return a.modifiedAt > b.modifiedAt;
+    });
+    return list;
+}
+
+QStringList listSubfolders(const QString& parentFolder) {
+    QStringList out;
+    QDir dir(parentFolder);
+    if (!dir.exists()) {
+        return out;
+    }
+    const QFileInfoList entries =
+        dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name | QDir::IgnoreCase);
+    for (const QFileInfo& fi : entries) {
+        if (fi.fileName().startsWith('.')) {
+            continue; // Hide internal .assets directories
+        }
+        out.append(QDir::cleanPath(fi.absoluteFilePath()));
+    }
+    return out;
+}
+
+bool renameNote(const QString& oldFilePath, const QString& newTitle, QString& outNewFilePath) {
+    NoteDocument doc;
+    if (!loadNote(oldFilePath, doc)) {
+        return false;
+    }
+    const QFileInfo oldInfo(oldFilePath);
+    const QString cleanTitle = newTitle.trimmed().isEmpty() ? oldInfo.completeBaseName() : newTitle.trimmed();
+    doc.title = cleanTitle;
+
+    const QString targetDir = oldInfo.absolutePath();
+    const QString desiredPath = QDir(targetDir).filePath(sanitizeFileName(cleanTitle) + kNoteExtension);
+    QString finalPath = oldFilePath;
+    if (QDir::cleanPath(desiredPath).compare(QDir::cleanPath(oldFilePath), Qt::CaseInsensitive) != 0) {
+        finalPath = uniqueNotePath(targetDir, cleanTitle);
+    }
+
+    if (!saveNote(finalPath, doc)) {
+        return false;
+    }
+    if (QDir::cleanPath(finalPath).compare(QDir::cleanPath(oldFilePath), Qt::CaseInsensitive) != 0) {
+        QFile::remove(oldFilePath);
+    }
+    outNewFilePath = finalPath;
+    return true;
+}
+
+bool moveNote(const QString& filePath, const QString& targetFolderPath, QString& outNewFilePath) {
+    const QFileInfo oldInfo(filePath);
+    if (QDir::cleanPath(oldInfo.absolutePath())
+            .compare(QDir::cleanPath(targetFolderPath), Qt::CaseInsensitive) == 0) {
+        outNewFilePath = filePath;
+        return true;
+    }
+    NoteDocument doc;
+    if (!loadNote(filePath, doc)) {
+        return false;
+    }
+    const QString destPath = uniqueNotePath(targetFolderPath, doc.title);
+    if (!saveNote(destPath, doc)) {
+        return false;
+    }
+    QFile::remove(filePath);
+    outNewFilePath = destPath;
+    return true;
+}
+
+namespace {
+bool isAnyProcessRunning(const QStringList& exeNames) {
+#ifdef Q_OS_WIN
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            const QString cur = QString::fromWCharArray(pe.szExeFile);
+            for (const QString& target : exeNames) {
+                if (cur.compare(target, Qt::CaseInsensitive) == 0) {
+                    found = true;
+                    break;
+                }
+            }
+            if (found) break;
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+#else
+    (void)exeNames;
+    return false;
+#endif
+}
+
+QStringList detectDropboxRoots() {
+    QStringList roots;
+    const QStringList infoFiles = {
+        QDir(qEnvironmentVariable("APPDATA")).filePath("Dropbox/info.json"),
+        QDir(qEnvironmentVariable("LOCALAPPDATA")).filePath("Dropbox/info.json")
+    };
+    for (const QString& infoPath : infoFiles) {
+        QFile f(infoPath);
+        if (!f.open(QIODevice::ReadOnly)) continue;
+        const QJsonDocument jdoc = QJsonDocument::fromJson(f.readAll());
+        if (!jdoc.isObject()) continue;
+        const QJsonObject obj = jdoc.object();
+        for (const QString& key : {"personal", "business"}) {
+            const QString p = obj[key].toObject()["path"].toString().trimmed();
+            if (!p.isEmpty() && QDir(p).exists()) {
+                const QString clean = QDir::cleanPath(p);
+                if (!roots.contains(clean, Qt::CaseInsensitive)) {
+                    roots.append(clean);
+                }
+            }
+        }
+    }
+    const QString fallback = QDir::cleanPath(QDir::homePath() + "/Dropbox");
+    if (QDir(fallback).exists() && !roots.contains(fallback, Qt::CaseInsensitive)) {
+        roots.append(fallback);
+    }
+    return roots;
+}
+
+QStringList detectGoogleDriveRoots() {
+    QStringList roots;
+    // Google Drive for Desktop mounts a virtual drive (e.g. G:\My Drive or G:\Il mio Drive).
+    const QStringList localizedNames = {
+        "My Drive", "Il mio Drive", "Mon Drive", "Mi unidad", "Meine Ablage", "Meu Drive"
+    };
+    for (const QFileInfo& drv : QDir::drives()) {
+        const QString drvRoot = drv.absoluteFilePath();
+        for (const QString& sub : localizedNames) {
+            const QString cand = QDir::cleanPath(QDir(drvRoot).filePath(sub));
+            if (QDir(cand).exists() && !roots.contains(cand, Qt::CaseInsensitive)) {
+                roots.append(cand);
+            }
+        }
+    }
+    for (const QString& homeSub : {"Google Drive", "GoogleDrive"}) {
+        const QString cand = QDir::cleanPath(QDir::homePath() + "/" + homeSub);
+        if (QDir(cand).exists() && !roots.contains(cand, Qt::CaseInsensitive)) {
+            roots.append(cand);
+        }
+    }
+    return roots;
+}
+} // namespace
+
+QString cloudProviderName(CloudProvider provider) {
+    switch (provider) {
+    case CloudProvider::OneDrive:    return "OneDrive";
+    case CloudProvider::GoogleDrive: return "Google Drive";
+    case CloudProvider::Dropbox:     return "Dropbox";
+    case CloudProvider::ICloudDrive: return "iCloud Drive";
+    case CloudProvider::CustomCloud: return "Cloud Folder";
+    case CloudProvider::None:
+    default:                         return "Local";
+    }
+}
+
+bool isCloudClientRunning(CloudProvider provider) {
+    switch (provider) {
+    case CloudProvider::OneDrive:
+        return isAnyProcessRunning({"OneDrive.exe"});
+    case CloudProvider::GoogleDrive:
+        return isAnyProcessRunning({"GoogleDriveFS.exe"});
+    case CloudProvider::Dropbox:
+        return isAnyProcessRunning({"Dropbox.exe"});
+    case CloudProvider::ICloudDrive:
+        return isAnyProcessRunning({"iCloudDrive.exe", "iCloudServices.exe"});
+    case CloudProvider::CustomCloud:
+        return true; // Custom client (MEGA, Proton, Nextcloud, Syncthing, etc.)
+    case CloudProvider::None:
+    default:
+        return false;
+    }
+}
+
+QList<DetectedCloudDrive> detectCloudDrives() {
+    QList<DetectedCloudDrive> out;
+    auto addUnique = [&](CloudProvider prov, const QString& name, const QString& root) {
+        if (root.trimmed().isEmpty() || !QDir(root).exists()) return;
+        const QString clean = QDir::cleanPath(root);
+        for (const auto& existing : out) {
+            if (existing.rootPath.compare(clean, Qt::CaseInsensitive) == 0) {
+                return;
+            }
+        }
+        out.append(DetectedCloudDrive{prov, name, clean, isCloudClientRunning(prov)});
+    };
+
+    // 1. OneDrive
+    const QStringList odCandidates = {
+        qEnvironmentVariable("OneDrive"),
+        qEnvironmentVariable("OneDriveConsumer"),
+        qEnvironmentVariable("OneDriveCommercial"),
+        QDir::homePath() + "/OneDrive"
+    };
+    for (const QString& c : odCandidates) {
+        addUnique(CloudProvider::OneDrive, "OneDrive", c);
+    }
+
+    // 2. Google Drive for Desktop
+    for (const QString& g : detectGoogleDriveRoots()) {
+        addUnique(CloudProvider::GoogleDrive, "Google Drive", g);
+    }
+
+    // 3. Dropbox
+    for (const QString& d : detectDropboxRoots()) {
+        addUnique(CloudProvider::Dropbox, "Dropbox", d);
+    }
+
+    // 4. iCloud Drive
+    addUnique(CloudProvider::ICloudDrive, "iCloud Drive", QDir::homePath() + "/iCloudDrive");
+
+    return out;
+}
+
+CloudProvider detectProviderForPath(const QString& path) {
+    if (path.trimmed().isEmpty()) {
+        return CloudProvider::None;
+    }
+    const QString clean = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
+
+    // First match against real detected cloud roots on this PC.
+    const QList<DetectedCloudDrive> drives = detectCloudDrives();
+    for (const auto& drv : drives) {
+        if (clean.compare(drv.rootPath, Qt::CaseInsensitive) == 0 ||
+            clean.startsWith(drv.rootPath + "/", Qt::CaseInsensitive)) {
+            return drv.provider;
+        }
+    }
+
+    // Fallback heuristic on path segments (handles custom-named or unmounted cloud folders).
+    const QStringList parts = clean.split('/', Qt::SkipEmptyParts);
+    for (const QString& seg : parts) {
+        if (seg.contains("OneDrive", Qt::CaseInsensitive)) return CloudProvider::OneDrive;
+        if (seg.contains("Google Drive", Qt::CaseInsensitive) ||
+            seg.compare("My Drive", Qt::CaseInsensitive) == 0 ||
+            seg.compare("Il mio Drive", Qt::CaseInsensitive) == 0) {
+            return CloudProvider::GoogleDrive;
+        }
+        if (seg.contains("Dropbox", Qt::CaseInsensitive)) return CloudProvider::Dropbox;
+        if (seg.contains("iCloudDrive", Qt::CaseInsensitive) ||
+            seg.contains("iCloud Drive", Qt::CaseInsensitive)) {
+            return CloudProvider::ICloudDrive;
+        }
+        if (seg.contains("Nextcloud", Qt::CaseInsensitive) ||
+            seg.contains("Proton Drive", Qt::CaseInsensitive) ||
+            seg.compare("MEGA", Qt::CaseInsensitive) == 0 ||
+            seg.compare("Box", Qt::CaseInsensitive) == 0) {
+            return CloudProvider::CustomCloud;
+        }
+    }
+    return CloudProvider::None;
+}
+
+bool pinPathForCloudSync(const QString& path, bool recursive) {
+#ifdef Q_OS_WIN
+    auto pinSingle = [](const QString& p) -> bool {
+        const std::wstring wpath = QDir::toNativeSeparators(p).toStdWString();
+        const DWORD attrs = GetFileAttributesW(wpath.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            return false;
+        }
+        const DWORD newAttrs = (attrs | FILE_ATTRIBUTE_PINNED) & ~FILE_ATTRIBUTE_UNPINNED;
+        if (newAttrs == attrs) {
+            return true;
+        }
+        return SetFileAttributesW(wpath.c_str(), newAttrs) != 0;
+    };
+
+    bool anyOk = pinSingle(path);
+    if (recursive && QDir(path).exists()) {
+        QDirIterator it(path, QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot,
+                        QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            anyOk = pinSingle(it.next()) || anyOk;
+        }
+    }
+    return anyOk;
+#else
+    (void)path;
+    (void)recursive;
+    return false;
+#endif
+}
+
+CloudSyncStatus inspectCloudSyncStatus(const QString& folderPath, bool syncEnabled) {
+    CloudSyncStatus st;
+    st.provider = detectProviderForPath(folderPath);
+    if (st.provider == CloudProvider::None && syncEnabled) {
+        // User explicitly activated sync on a custom synced folder (e.g. MEGA / Syncthing).
+        st.provider = CloudProvider::CustomCloud;
+    }
+    st.providerName = cloudProviderName(st.provider);
+    st.insideCloudDrive = (st.provider != CloudProvider::None);
+    st.clientRunning = isCloudClientRunning(st.provider);
+
+#ifdef Q_OS_WIN
+    if (st.insideCloudDrive && QDir(folderPath).exists()) {
+        const std::wstring wpath = QDir::toNativeSeparators(folderPath).toStdWString();
+        const DWORD attrs = GetFileAttributesW(wpath.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES) {
+            const bool isPinned = (attrs & FILE_ATTRIBUTE_PINNED) != 0;
+            const bool isOnlineOnly = (attrs & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_UNPINNED)) != 0;
+            st.pinnedLocally = isPinned || !isOnlineOnly;
+        }
+    }
+#endif
+
+    if (!syncEnabled) {
+        st.state = SyncState::LocalOnly;
+        st.statusText = st.insideCloudDrive
+                            ? QString("Sync paused (%1)").arg(st.providerName)
+                            : "Local folder only";
+        return st;
+    }
+
+    if (!st.clientRunning) {
+        st.state = SyncState::ClientNotRunning;
+        st.statusText = QString("%1 not running").arg(st.providerName);
+        return st;
+    }
+
+    if (st.pinnedLocally || st.provider == CloudProvider::Dropbox || st.provider == CloudProvider::CustomCloud) {
+        st.state = SyncState::SyncedGreenTick;
+        st.statusText = QString("%1 Synced").arg(st.providerName);
+    } else {
+        st.state = SyncState::SyncingOrUnpinned;
+        st.statusText = QString("Syncing %1…").arg(st.providerName);
+    }
+    return st;
+}
+
+int copyNotesTree(const QString& srcFolder, const QString& dstFolder) {
+    const QString cleanSrc = QDir::cleanPath(srcFolder);
+    const QString cleanDst = QDir::cleanPath(dstFolder);
+    if (cleanSrc.compare(cleanDst, Qt::CaseInsensitive) == 0 || !QDir(cleanSrc).exists()) {
+        return 0;
+    }
+    QDir().mkpath(cleanDst);
+    int copied = 0;
+    QDirIterator it(cleanSrc, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString srcFile = it.next();
+        const QString rel = QDir(cleanSrc).relativeFilePath(srcFile);
+        const QString dstFile = QDir(cleanDst).filePath(rel);
+        QDir().mkpath(QFileInfo(dstFile).absolutePath());
+        if (!QFileInfo::exists(dstFile)) {
+            if (QFile::copy(srcFile, dstFile)) {
+                ++copied;
+            }
+        }
+    }
+    if (detectProviderForPath(cleanDst) != CloudProvider::None) {
+        pinPathForCloudSync(cleanDst, true);
+    }
+    return copied;
+}
+
+} // namespace NoteStorage

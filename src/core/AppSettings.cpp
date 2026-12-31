@@ -1,11 +1,49 @@
 #include "core/AppSettings.h"
 
+#include <QDir>
+#include <QStandardPaths>
 #include <QStringList>
 
 #include <algorithm>
 
 AppSettings::AppSettings()
     : m_settings("NoteApp", "NoteApp") {}
+
+QString AppSettings::storageRoot() const {
+    const QString fallback =
+        QDir(QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation))
+            .filePath("NoteApp");
+    const QString stored = m_settings.value("storage/root", fallback).toString().trimmed();
+    return stored.isEmpty() ? fallback : stored;
+}
+
+void AppSettings::setStorageRoot(const QString& path) {
+    if (!path.trimmed().isEmpty()) {
+        m_settings.setValue("storage/root", QDir::cleanPath(path));
+    }
+}
+
+bool AppSettings::oneDriveSyncEnabled() const {
+    return m_settings.value("storage/oneDriveSync", false).toBool();
+}
+
+void AppSettings::setOneDriveSyncEnabled(bool enabled) {
+    m_settings.setValue("storage/oneDriveSync", enabled);
+}
+
+QString AppSettings::localFallbackRoot() const {
+    const QString fallback =
+        QDir(QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation))
+            .filePath("NoteApp");
+    const QString stored = m_settings.value("storage/localFallback", fallback).toString().trimmed();
+    return stored.isEmpty() ? fallback : stored;
+}
+
+void AppSettings::setLocalFallbackRoot(const QString& path) {
+    if (!path.trimmed().isEmpty()) {
+        m_settings.setValue("storage/localFallback", QDir::cleanPath(path));
+    }
+}
 
 qreal AppSettings::savedZoom() const {
     return m_settings.value("view/savedZoom", 1.0).toDouble();
@@ -65,6 +103,15 @@ void AppSettings::setStabilization(qreal stabilization) {
     m_settings.setValue("pen/stabilization", std::clamp(stabilization, 0.0, 1.0));
 }
 
+LineStyle AppSettings::penLineStyle() const {
+    return static_cast<LineStyle>(
+        std::clamp(m_settings.value("pen/lineStyle", 0).toInt(), 0, 2));
+}
+
+void AppSettings::setPenLineStyle(LineStyle style) {
+    m_settings.setValue("pen/lineStyle", static_cast<int>(style));
+}
+
 QList<PenPreset> AppSettings::penPresets() const {
     QList<PenPreset> list;
     const QStringList raw = m_settings.value("pen/presets").toStringList();
@@ -87,15 +134,18 @@ QList<PenPreset> AppSettings::penPresets() const {
                 if (parts.size() >= 5) {
                     preset.stabilization = std::clamp(parts[4].toDouble(), 0.0, 1.0);
                 }
+                if (parts.size() >= 6) {
+                    preset.lineStyle = static_cast<LineStyle>(std::clamp(parts[5].toInt(), 0, 2));
+                }
                 list.append(preset);
             }
         }
     }
     if (list.isEmpty()) {
         list = {
-            {QColor("#1F2937"), 0.45, PenType::Stylus, 0.50, 0.35},
-            {QColor("#2563EB"), 0.70, PenType::Fountain, 0.70, 0.40},
-            {QColor("#DC2626"), 1.30, PenType::Ballpoint, 0.25, 0.30},
+            {QColor("#1F2937"), 0.45, PenType::Stylus, 0.50, 0.35, LineStyle::Solid},
+            {QColor("#2563EB"), 0.70, PenType::Fountain, 0.70, 0.40, LineStyle::Solid},
+            {QColor("#DC2626"), 1.30, PenType::Ballpoint, 0.25, 0.30, LineStyle::Solid},
         };
     }
     return list;
@@ -104,12 +154,13 @@ QList<PenPreset> AppSettings::penPresets() const {
 void AppSettings::setPenPresets(const QList<PenPreset>& presets) {
     QStringList raw;
     for (const auto& p : presets) {
-        raw.append(QString("%1|%2|%3|%4|%5")
+        raw.append(QString("%1|%2|%3|%4|%5|%6")
                        .arg(p.color.name())
                        .arg(p.widthMm, 0, 'f', 2)
                        .arg(static_cast<int>(p.penType))
                        .arg(p.pressureSensitivity, 0, 'f', 2)
-                       .arg(p.stabilization, 0, 'f', 2));
+                       .arg(p.stabilization, 0, 'f', 2)
+                       .arg(static_cast<int>(p.lineStyle)));
     }
     m_settings.setValue("pen/presets", raw);
 }
@@ -207,6 +258,63 @@ qreal AppSettings::eraserRadiusMm() const {
 
 void AppSettings::setEraserRadiusMm(qreal radiusMm) {
     m_settings.setValue("eraser/radiusMm", radiusMm);
+}
+
+QColor AppSettings::laserColor() const {
+    const QColor c(m_settings.value("laser/color", "#EF4444").toString());
+    return c.isValid() ? c : QColor("#EF4444");
+}
+
+void AppSettings::setLaserColor(const QColor& color) {
+    if (color.isValid()) {
+        m_settings.setValue("laser/color", color.name());
+    }
+}
+
+int AppSettings::laserHoldMs() const {
+    return std::clamp(m_settings.value("laser/holdMs", 850).toInt(), 300, 2500);
+}
+
+void AppSettings::setLaserHoldMs(int ms) {
+    m_settings.setValue("laser/holdMs", std::clamp(ms, 300, 2500));
+}
+
+QColor AppSettings::paperBgColor() const {
+    const QColor c(m_settings.value("paper/bgColor", "#FFFFFF").toString());
+    return c.isValid() ? c : QColor("#FFFFFF");
+}
+
+void AppSettings::setPaperBgColor(const QColor& color) {
+    if (color.isValid()) {
+        m_settings.setValue("paper/bgColor", color.name());
+    }
+}
+
+QColor AppSettings::patternColor() const {
+    const QColor c(m_settings.value("paper/patternColor", "#D0DCEB").toString());
+    return c.isValid() ? c : QColor("#D0DCEB");
+}
+
+void AppSettings::setPatternColor(const QColor& color) {
+    if (color.isValid()) {
+        m_settings.setValue("paper/patternColor", color.name());
+    }
+}
+
+bool AppSettings::lineSnapEnabled() const {
+    return m_settings.value("drawing/lineSnapEnabled", true).toBool();
+}
+
+void AppSettings::setLineSnapEnabled(bool enabled) {
+    m_settings.setValue("drawing/lineSnapEnabled", enabled);
+}
+
+int AppSettings::lineSnapHoldMs() const {
+    return std::clamp(m_settings.value("drawing/lineSnapHoldMs", 450).toInt(), 200, 1200);
+}
+
+void AppSettings::setLineSnapHoldMs(int ms) {
+    m_settings.setValue("drawing/lineSnapHoldMs", std::clamp(ms, 200, 1200));
 }
 
 BarEdge AppSettings::barEdge() const {

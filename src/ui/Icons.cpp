@@ -7,6 +7,7 @@
 #include <QPen>
 #include <QPixmap>
 #include <QPolygonF>
+#include <QRadialGradient>
 #include <QRectF>
 
 #include <cmath>
@@ -192,6 +193,109 @@ QIcon makeFullscreenIcon(bool isFullScreen) {
         p.drawPolyline(QPolygonF{{5, 15}, {5, 19}, {9, 19}});
         p.drawPolyline(QPolygonF{{19, 15}, {19, 19}, {15, 19}});
     }
+    return QIcon(pm);
+}
+
+QIcon makeTrashIcon(bool activeDrop) {
+    constexpr int size = 28;
+    constexpr qreal dpr = 2.0;
+    QPixmap pm(static_cast<int>(size * dpr), static_cast<int>(size * dpr));
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    const QColor fg = activeDrop ? Qt::white : QColor("#DC2626");
+    p.setPen(QPen(fg, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setBrush(Qt::NoBrush);
+
+    // Lid handle + bar (tilted slightly open when activeDrop is true!).
+    p.save();
+    if (activeDrop) {
+        p.translate(14.0, 7.5);
+        p.rotate(-14.0);
+        p.translate(-14.0, -7.5);
+    }
+    p.drawLine(QPointF(6.5, 8.2), QPointF(21.5, 8.2));
+    p.drawRoundedRect(QRectF(11.0, 4.8, 6.0, 3.4), 1.2, 1.2);
+    p.restore();
+
+    // Bin body.
+    QPainterPath body;
+    body.moveTo(8.2, 10.2);
+    body.lineTo(9.4, 22.6);
+    body.quadTo(9.6, 24.0, 11.2, 24.0);
+    body.lineTo(16.8, 24.0);
+    body.quadTo(18.4, 24.0, 18.6, 22.6);
+    body.lineTo(19.8, 10.2);
+    p.drawPath(body);
+
+    // Inner vertical ribs.
+    p.setPen(QPen(fg, 1.6, Qt::SolidLine, Qt::RoundCap));
+    p.drawLine(QPointF(12.2, 13.0), QPointF(12.5, 20.8));
+    p.drawLine(QPointF(15.8, 13.0), QPointF(15.5, 20.8));
+
+    return QIcon(pm);
+}
+
+QIcon makeUndoRedoIcon(bool isRedo) {
+    constexpr int size = 24;
+    constexpr qreal dpr = 2.0;
+    QPixmap pm(static_cast<int>(size * dpr), static_cast<int>(size * dpr));
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    if (isRedo) {
+        p.translate(size, 0.0);
+        p.scale(-1.0, 1.0);
+    }
+
+    p.setPen(QPen(Qt::white, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setBrush(Qt::NoBrush);
+
+    // Curved U-turn arrow pointing left (mirrored for Redo).
+    QPainterPath arc;
+    arc.moveTo(6.2, 9.2);
+    arc.lineTo(13.8, 9.2);
+    arc.cubicTo(18.6, 9.2, 18.6, 17.5, 13.2, 17.5);
+    arc.lineTo(9.2, 17.5);
+    p.drawPath(arc);
+
+    // Arrowhead.
+    p.drawPolyline(QPolygonF{{9.6, 5.8}, {5.8, 9.2}, {9.6, 12.6}});
+    return QIcon(pm);
+}
+
+QIcon makePlusIcon() {
+    constexpr int size = 24;
+    constexpr qreal dpr = 2.0;
+    QPixmap pm(static_cast<int>(size * dpr), static_cast<int>(size * dpr));
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(QPen(Qt::white, 2.2, Qt::SolidLine, Qt::RoundCap));
+    p.drawLine(QPointF(12.0, 5.5), QPointF(12.0, 18.5));
+    p.drawLine(QPointF(5.5, 12.0), QPointF(18.5, 12.0));
+    return QIcon(pm);
+}
+
+QIcon makeBackIcon() {
+    constexpr int size = 24;
+    constexpr qreal dpr = 2.0;
+    QPixmap pm(static_cast<int>(size * dpr), static_cast<int>(size * dpr));
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(QPen(Qt::white, 2.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.drawLine(QPointF(6.5, 12.0), QPointF(18.0, 12.0));
+    p.drawPolyline(QPolygonF{{11.5, 6.8}, {6.2, 12.0}, {11.5, 17.2}});
     return QIcon(pm);
 }
 
@@ -399,6 +503,339 @@ QIcon makeLassoToolIcon() {
     p.setBrush(QColor("#1D4ED8"));
     p.drawEllipse(QPointF(12.2, 20.4), 2.7, 2.7);
 
+    return QIcon(pm);
+}
+
+QIcon makeLaserToolIcon(const QColor& laserColor) {
+    constexpr int size = 30;
+    constexpr qreal dpr = 2.0;
+    QPixmap pm(static_cast<int>(size * dpr), static_cast<int>(size * dpr));
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.scale(size / 32.0, size / 32.0);
+
+    // Soft glowing laser halo at the tip.
+    QRadialGradient glow(16.0, 5.4, 7.0);
+    QColor cOuter = laserColor;
+    cOuter.setAlpha(0);
+    QColor cMid = laserColor;
+    cMid.setAlpha(135);
+    glow.setColorAt(0.0, Qt::white);
+    glow.setColorAt(0.32, cMid);
+    glow.setColorAt(1.0, cOuter);
+    p.setPen(Qt::NoPen);
+    p.setBrush(glow);
+    p.drawEllipse(QPointF(16.0, 5.4), 6.8, 6.8);
+
+    // Short laser beam rays around the emitter tip.
+    p.setPen(QPen(laserColor, 1.2, Qt::SolidLine, Qt::RoundCap));
+    p.drawLine(QPointF(16.0, 1.2), QPointF(16.0, 2.7));
+    p.drawLine(QPointF(11.2, 3.0), QPointF(12.5, 4.1));
+    p.drawLine(QPointF(20.8, 3.0), QPointF(19.5, 4.1));
+
+    // Metallic silver nozzle collar.
+    QLinearGradient collarGrad(12.0, 10.0, 20.0, 10.0);
+    collarGrad.setColorAt(0.0, QColor("#94A3B8"));
+    collarGrad.setColorAt(0.42, QColor("#F8FAFC"));
+    collarGrad.setColorAt(1.0, QColor("#64748B"));
+    p.setPen(QPen(QColor("#475569"), 0.85, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setBrush(collarGrad);
+    p.drawPolygon(QPolygonF{{13.2, 7.4}, {18.8, 7.4}, {20.2, 12.2}, {11.8, 12.2}});
+
+    // Sleek dark graphite laser pointer body.
+    QLinearGradient bodyGrad(11.5, 19.0, 20.5, 19.0);
+    bodyGrad.setColorAt(0.0, QColor("#1E293B"));
+    bodyGrad.setColorAt(0.35, QColor("#475569"));
+    bodyGrad.setColorAt(0.75, QColor("#334155"));
+    bodyGrad.setColorAt(1.0, QColor("#0F172A"));
+    p.setPen(QPen(QColor("#0F172A"), 0.8));
+    p.setBrush(bodyGrad);
+    p.drawRoundedRect(QRectF(11.8, 12.2, 8.4, 16.4), 2.2, 2.2);
+
+    // Glowing laser power button on the barrel.
+    p.setPen(QPen(Qt::white, 0.7));
+    p.setBrush(laserColor);
+    p.drawEllipse(QPointF(16.0, 18.2), 2.1, 2.1);
+
+    // Bright emitter core dot.
+    p.setPen(Qt::NoPen);
+    p.setBrush(laserColor);
+    p.drawEllipse(QPointF(16.0, 5.4), 2.0, 2.0);
+    p.setBrush(Qt::white);
+    p.drawEllipse(QPointF(16.0, 5.4), 0.9, 0.9);
+
+    return QIcon(pm);
+}
+
+QIcon makeStickerToolIcon() {
+    constexpr int size = 30;
+    constexpr qreal dpr = 2.0;
+    QPixmap pm(static_cast<int>(size * dpr), static_cast<int>(size * dpr));
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.scale(size / 32.0, size / 32.0);
+
+    // Warm golden-amber rounded sticker body with peeled bottom-right corner.
+    QPainterPath body;
+    body.moveTo(8.0, 4.5);
+    body.lineTo(24.0, 4.5);
+    body.quadTo(27.5, 4.5, 27.5, 8.0);
+    body.lineTo(27.5, 19.5);
+    body.lineTo(19.5, 27.5);
+    body.lineTo(8.0, 27.5);
+    body.quadTo(4.5, 27.5, 4.5, 24.0);
+    body.lineTo(4.5, 8.0);
+    body.quadTo(4.5, 4.5, 8.0, 4.5);
+    body.closeSubpath();
+
+    QLinearGradient stickerGrad(5.0, 5.0, 27.0, 27.0);
+    stickerGrad.setColorAt(0.0, QColor("#FDE68A"));
+    stickerGrad.setColorAt(0.5, QColor("#FBBF24"));
+    stickerGrad.setColorAt(1.0, QColor("#F59E0B"));
+    p.setPen(QPen(QColor("#B45309"), 1.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setBrush(stickerGrad);
+    p.drawPath(body);
+
+    // Crisp 5-point white star inside the sticker.
+    QPolygonF star;
+    constexpr qreal pi = 3.14159265358979323846;
+    for (int i = 0; i < 10; ++i) {
+        const qreal r = (i % 2 == 0) ? 6.2 : 2.8;
+        const qreal a = -pi * 0.5 + i * (pi / 5.0);
+        star.append(QPointF(15.2 + r * std::cos(a), 15.2 + r * std::sin(a)));
+    }
+    p.setPen(QPen(QColor("#D97706"), 0.7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setBrush(QColor("#FFFFFF"));
+    p.drawPolygon(star);
+
+    // Peeled corner flap at bottom-right.
+    QPainterPath peel;
+    peel.moveTo(27.5, 19.5);
+    peel.lineTo(21.2, 19.5);
+    peel.quadTo(19.5, 19.5, 19.5, 21.2);
+    peel.lineTo(19.5, 27.5);
+    peel.closeSubpath();
+
+    QLinearGradient peelGrad(19.5, 19.5, 27.5, 27.5);
+    peelGrad.setColorAt(0.0, QColor("#FFFBEB"));
+    peelGrad.setColorAt(1.0, QColor("#FDE68A"));
+    p.setPen(QPen(QColor("#B45309"), 0.9, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setBrush(peelGrad);
+    p.drawPath(peel);
+
+    return QIcon(pm);
+}
+
+QStringList folderSymbolIds() {
+    return {
+        "folder", "atom", "sigma", "code",
+        "book", "flask", "globe", "music",
+        "palette", "star", "briefcase", "heart"
+    };
+}
+
+void drawFolderSymbol(QPainter& p, const QString& symbolId, const QRectF& rect, const QColor& color) {
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, true);
+    const qreal s = std::min(rect.width(), rect.height());
+    const qreal scale = s / 24.0;
+    p.translate(rect.center().x() - 12.0 * scale, rect.center().y() - 12.0 * scale);
+    p.scale(scale, scale);
+
+    QPen pen(color, 1.9, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    p.setPen(pen);
+    p.setBrush(Qt::NoBrush);
+
+    if (symbolId == "atom") {
+        p.setBrush(color);
+        p.setPen(Qt::NoPen);
+        p.drawEllipse(QPointF(12.0, 12.0), 2.3, 2.3);
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(color, 1.65, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        for (int a : {0, 60, 120}) {
+            p.save();
+            p.translate(12.0, 12.0);
+            p.rotate(a);
+            p.drawEllipse(QPointF(0.0, 0.0), 9.0, 3.8);
+            p.restore();
+        }
+    } else if (symbolId == "sigma") {
+        p.setPen(QPen(color, 2.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        QPainterPath path;
+        path.moveTo(18.0, 5.0);
+        path.lineTo(6.5, 5.0);
+        path.lineTo(13.2, 12.0);
+        path.lineTo(6.5, 19.0);
+        path.lineTo(18.0, 19.0);
+        p.drawPath(path);
+    } else if (symbolId == "code") {
+        p.setPen(QPen(color, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        QPainterPath left;
+        left.moveTo(8.0, 8.0);
+        left.lineTo(4.0, 12.0);
+        left.lineTo(8.0, 16.0);
+        p.drawPath(left);
+        QPainterPath right;
+        right.moveTo(16.0, 8.0);
+        right.lineTo(20.0, 12.0);
+        right.lineTo(16.0, 16.0);
+        p.drawPath(right);
+        p.drawLine(QPointF(13.6, 5.5), QPointF(10.4, 18.5));
+    } else if (symbolId == "book") {
+        QPainterPath b;
+        b.moveTo(5.0, 4.5);
+        b.lineTo(18.5, 4.5);
+        b.lineTo(18.5, 19.5);
+        b.lineTo(7.2, 19.5);
+        b.quadTo(5.0, 19.5, 5.0, 17.5);
+        b.closeSubpath();
+        p.drawPath(b);
+        p.drawLine(QPointF(8.5, 8.5), QPointF(15.2, 8.5));
+        p.drawLine(QPointF(8.5, 12.0), QPointF(13.5, 12.0));
+    } else if (symbolId == "flask") {
+        QPainterPath fl;
+        fl.moveTo(9.2, 4.0);
+        fl.lineTo(14.8, 4.0);
+        fl.moveTo(10.2, 4.0);
+        fl.lineTo(10.2, 9.5);
+        fl.lineTo(5.2, 18.0);
+        fl.quadTo(4.5, 19.5, 6.2, 19.5);
+        fl.lineTo(17.8, 19.5);
+        fl.quadTo(19.5, 19.5, 18.8, 18.0);
+        fl.lineTo(13.8, 9.5);
+        fl.lineTo(13.8, 4.0);
+        p.drawPath(fl);
+        p.drawLine(QPointF(7.6, 15.2), QPointF(16.4, 15.2));
+    } else if (symbolId == "globe") {
+        p.drawEllipse(QPointF(12.0, 12.0), 8.5, 8.5);
+        p.drawEllipse(QPointF(12.0, 12.0), 4.0, 8.5);
+        p.drawLine(QPointF(3.8, 12.0), QPointF(20.2, 12.0));
+        p.drawLine(QPointF(5.5, 7.6), QPointF(18.5, 7.6));
+        p.drawLine(QPointF(5.5, 16.4), QPointF(18.5, 16.4));
+    } else if (symbolId == "music") {
+        p.drawLine(QPointF(10.0, 16.5), QPointF(10.0, 6.0));
+        p.drawLine(QPointF(10.0, 6.0), QPointF(19.0, 4.5));
+        p.drawLine(QPointF(19.0, 4.5), QPointF(19.0, 14.5));
+        p.setBrush(color);
+        p.drawEllipse(QPointF(7.8, 17.0), 2.4, 2.0);
+        p.drawEllipse(QPointF(16.8, 15.0), 2.4, 2.0);
+    } else if (symbolId == "palette") {
+        QPainterPath pal;
+        pal.moveTo(12.0, 3.8);
+        pal.cubicTo(6.5, 3.8, 3.5, 7.8, 3.8, 12.8);
+        pal.cubicTo(4.0, 17.5, 7.8, 20.2, 11.8, 20.0);
+        pal.cubicTo(13.8, 19.9, 14.4, 18.4, 13.8, 17.2);
+        pal.cubicTo(13.2, 16.0, 14.2, 15.0, 15.8, 15.0);
+        pal.lineTo(17.2, 15.0);
+        pal.cubicTo(19.6, 15.0, 20.6, 13.2, 20.2, 10.6);
+        pal.cubicTo(19.5, 6.5, 16.2, 3.8, 12.0, 3.8);
+        p.drawPath(pal);
+        p.setPen(Qt::NoPen);
+        p.setBrush(color);
+        p.drawEllipse(QPointF(8.2, 9.8), 1.3, 1.3);
+        p.drawEllipse(QPointF(12.0, 7.8), 1.3, 1.3);
+        p.drawEllipse(QPointF(15.6, 9.6), 1.3, 1.3);
+        p.drawEllipse(QPointF(7.8, 14.0), 1.3, 1.3);
+    } else if (symbolId == "star") {
+        QPolygonF star;
+        constexpr qreal pi = 3.14159265358979323846;
+        for (int i = 0; i < 10; ++i) {
+            const qreal r = (i % 2 == 0) ? 8.6 : 4.0;
+            const qreal a = -pi * 0.5 + i * (pi / 5.0);
+            star.append(QPointF(12.0 + r * std::cos(a), 12.4 + r * std::sin(a)));
+        }
+        p.drawPolygon(star);
+    } else if (symbolId == "briefcase") {
+        p.drawRoundedRect(QRectF(4.0, 7.8, 16.0, 11.8), 2.2, 2.2);
+        QPainterPath handle;
+        handle.moveTo(9.0, 7.8);
+        handle.lineTo(9.0, 5.6);
+        handle.quadTo(9.0, 4.4, 10.4, 4.4);
+        handle.lineTo(13.6, 4.4);
+        handle.quadTo(15.0, 4.4, 15.0, 5.6);
+        handle.lineTo(15.0, 7.8);
+        p.drawPath(handle);
+        p.drawLine(QPointF(4.0, 12.6), QPointF(20.0, 12.6));
+    } else if (symbolId == "heart") {
+        QPainterPath h;
+        h.moveTo(12.0, 19.6);
+        h.cubicTo(6.0, 15.2, 3.8, 11.6, 3.8, 8.6);
+        h.cubicTo(3.8, 5.8, 6.2, 4.2, 8.6, 4.2);
+        h.cubicTo(10.3, 4.2, 11.4, 5.2, 12.0, 6.4);
+        h.cubicTo(12.6, 5.2, 13.7, 4.2, 15.4, 4.2);
+        h.cubicTo(17.8, 4.2, 20.2, 5.8, 20.2, 8.6);
+        h.cubicTo(20.2, 11.6, 18.0, 15.2, 12.0, 19.6);
+        p.drawPath(h);
+    } else {
+        // Classic clean folder outline
+        QPainterPath f;
+        f.moveTo(3.8, 7.4);
+        f.quadTo(3.8, 5.6, 5.6, 5.6);
+        f.lineTo(9.6, 5.6);
+        f.lineTo(11.6, 7.6);
+        f.lineTo(18.4, 7.6);
+        f.quadTo(20.2, 7.6, 20.2, 9.4);
+        f.lineTo(20.2, 16.8);
+        f.quadTo(20.2, 18.6, 18.4, 18.6);
+        f.lineTo(5.6, 18.6);
+        f.quadTo(3.8, 18.6, 3.8, 16.8);
+        f.closeSubpath();
+        p.drawPath(f);
+    }
+
+    p.restore();
+}
+
+QIcon makeFolderSidebarIcon(const QString& symbolId, const QColor& color) {
+    constexpr int size = 22;
+    constexpr qreal dpr = 2.0;
+    QPixmap pm(static_cast<int>(size * dpr), static_cast<int>(size * dpr));
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    QColor tint = color.isValid() ? color : QColor("#2563EB");
+    QColor bgTint = tint;
+    bgTint.setAlpha(36);
+
+    p.setPen(Qt::NoPen);
+    p.setBrush(bgTint);
+    p.drawRoundedRect(QRectF(1.0, 1.0, size - 2.0, size - 2.0), 6.0, 6.0);
+
+    drawFolderSymbol(p, symbolId, QRectF(3.8, 3.8, size - 7.6, size - 7.6), tint);
+    return QIcon(pm);
+}
+
+QIcon makeFolderSymbolPickerIcon(const QString& symbolId, const QColor& color, bool selected) {
+    constexpr int size = 34;
+    constexpr qreal dpr = 2.0;
+    QPixmap pm(static_cast<int>(size * dpr), static_cast<int>(size * dpr));
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    const QColor c = color.isValid() ? color : QColor("#2563EB");
+    if (selected) {
+        p.setPen(QPen(c.darker(115), 1.6));
+        p.setBrush(c);
+        p.drawRoundedRect(QRectF(1.5, 1.5, size - 3.0, size - 3.0), 8.0, 8.0);
+        drawFolderSymbol(p, symbolId, QRectF(6.5, 6.5, size - 13.0, size - 13.0), Qt::white);
+    } else {
+        p.setPen(QPen(QColor("#CBD5E1"), 1.0));
+        p.setBrush(QColor("#F8FAFC"));
+        p.drawRoundedRect(QRectF(1.5, 1.5, size - 3.0, size - 3.0), 8.0, 8.0);
+        drawFolderSymbol(p, symbolId, QRectF(6.5, 6.5, size - 13.0, size - 13.0), QColor("#334155"));
+    }
     return QIcon(pm);
 }
 

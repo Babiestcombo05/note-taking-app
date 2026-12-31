@@ -1,5 +1,6 @@
 #include "ui/ToolDialogs.h"
 #include "canvas/CanvasRenderer.h"
+#include "core/StickerStore.h"
 #include "ui/Icons.h"
 
 #include <QButtonGroup>
@@ -8,14 +9,17 @@
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QList>
+#include <QMenu>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPolygonF>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QScrollArea>
 #include <QSlider>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -55,6 +59,7 @@ protected:
         sample.baseWidth = m_state.widthMm;
         sample.penType = m_state.penType;
         sample.pressureSensitivity = m_state.pressureSensitivity;
+        sample.lineStyle = m_state.lineStyle;
 
         constexpr int steps = 42;
         sample.points.reserve(steps + 1);
@@ -278,6 +283,36 @@ PenDialogResult showPenSettings(QWidget* parentWindow, QWidget* anchorBtn, BarEd
         });
     }
     layout->addLayout(typeRow);
+
+    // --- Line Style selector (Solid / Dashed / Dotted) ---
+    layout->addWidget(new QLabel("Line Style:", &dlg));
+    auto* styleRow = new QHBoxLayout();
+    styleRow->setSpacing(6);
+    auto* styleGroup = new QButtonGroup(&dlg);
+    styleGroup->setExclusive(true);
+
+    struct StyleOption {
+        LineStyle style;
+        const char* label;
+    };
+    const StyleOption styleOptions[] = {
+        {LineStyle::Solid,  "Solid"},
+        {LineStyle::Dashed, "Dashed"},
+        {LineStyle::Dotted, "Dotted"},
+    };
+    for (const auto& opt : styleOptions) {
+        auto* btn = new QPushButton(opt.label, &dlg);
+        btn->setCheckable(true);
+        btn->setChecked(temp.lineStyle == opt.style);
+        btn->setStyleSheet(typeBtnStyle);
+        styleGroup->addButton(btn, static_cast<int>(opt.style));
+        styleRow->addWidget(btn);
+        QObject::connect(btn, &QPushButton::clicked, &dlg, [&, s = opt.style]() {
+            temp.lineStyle = s;
+            preview->updatePen(temp);
+        });
+    }
+    layout->addLayout(styleRow);
 
     // --- Color selector ---
     layout->addWidget(new QLabel("Color:", &dlg));
@@ -720,6 +755,173 @@ EraserDialogResult showEraserSettings(QWidget* parentWindow, QWidget* anchorBtn,
         out.radiusMm = tempRadius;
     }
     return out;
+}
+
+bool showLaserSettings(QWidget* parentWindow, QWidget* anchorBtn, BarEdge edge,
+                       QColor& colorInOut, int& holdMsInOut) {
+    QDialog dlg(parentWindow);
+    dlg.setWindowTitle("Laser Pointer");
+    dlg.setMinimumWidth(300);
+
+    QColor tempColor = colorInOut;
+    int tempHoldMs = holdMsInOut;
+
+    auto* layout = new QVBoxLayout(&dlg);
+    layout->setSpacing(10);
+
+    layout->addWidget(new QLabel("Laser Color:", &dlg));
+    auto* colorRow = new QHBoxLayout();
+    const QList<QColor> palette = {
+        QColor("#EF4444"), QColor("#3B82F6"), QColor("#22C55E"),
+        QColor("#EC4899"), QColor("#F59E0B"), QColor("#A855F7")
+    };
+    QList<QPushButton*> swatchBtns;
+    auto refreshDots = [&]() {
+        for (int i = 0; i < palette.size(); ++i) {
+            swatchBtns[i]->setIcon(Icons::makeColorDotIcon(palette[i], palette[i] == tempColor));
+        }
+    };
+    for (const QColor& c : palette) {
+        auto* b = new QPushButton(&dlg);
+        b->setFixedSize(30, 30);
+        b->setIconSize(QSize(26, 26));
+        b->setStyleSheet("QPushButton { background: transparent; border: none; padding: 0; }");
+        swatchBtns.append(b);
+        colorRow->addWidget(b);
+        QObject::connect(b, &QPushButton::clicked, &dlg, [&, c]() {
+            tempColor = c;
+            refreshDots();
+        });
+    }
+    colorRow->addStretch(1);
+    refreshDots();
+    layout->addLayout(colorRow);
+
+    auto* holdRow = new QHBoxLayout();
+    holdRow->addWidget(new QLabel("Disappear delay:", &dlg));
+    auto* holdVal = new QLabel(QString("%1 s").arg(tempHoldMs / 1000.0, 0, 'f', 2), &dlg);
+    holdVal->setStyleSheet("color: #2563EB; font-weight: 600;");
+    holdRow->addStretch(1);
+    holdRow->addWidget(holdVal);
+    layout->addLayout(holdRow);
+
+    auto* slider = new QSlider(Qt::Horizontal, &dlg);
+    slider->setRange(300, 2500);
+    slider->setSingleStep(50);
+    slider->setValue(std::clamp(tempHoldMs, 300, 2500));
+    layout->addWidget(slider);
+    QObject::connect(slider, &QSlider::valueChanged, &dlg, [&](int ms) {
+        tempHoldMs = ms;
+        holdVal->setText(QString("%1 s").arg(ms / 1000.0, 0, 'f', 2));
+    });
+
+    auto* btnRow = new QHBoxLayout();
+    btnRow->addStretch(1);
+    auto* applyBtn = new QPushButton("Apply", &dlg);
+    applyBtn->setObjectName("primaryBtn");
+    btnRow->addWidget(applyBtn);
+    layout->addLayout(btnRow);
+    QObject::connect(applyBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+
+    dlg.adjustSize();
+    dlg.move(anchorNearButton(anchorBtn, dlg.size(), edge, parentWindow));
+    if (dlg.exec() == QDialog::Accepted) {
+        colorInOut = tempColor;
+        holdMsInOut = tempHoldMs;
+        return true;
+    }
+    return false;
+}
+
+int showStickerPicker(QWidget* parentWindow, QWidget* anchorBtn, BarEdge edge,
+                      QList<Sticker>& stickersInOut, bool& didModifyList) {
+    didModifyList = false;
+    QDialog dlg(parentWindow);
+    dlg.setWindowTitle("Stickers");
+    dlg.setMinimumWidth(340);
+
+    int chosenIndex = -1;
+    auto* outer = new QVBoxLayout(&dlg);
+    outer->setSpacing(8);
+
+    auto* hint = new QLabel(
+        stickersInOut.isEmpty()
+            ? "No stickers yet.\nSelect strokes with the Lasso and tap '+ Sticker' to save reusable drawings!"
+            : "Tap a sticker to place it on the page (right-click to delete):",
+        &dlg);
+    hint->setWordWrap(true);
+    hint->setStyleSheet("color: #64748B; font-size: 12px;");
+    outer->addWidget(hint);
+
+    auto* scroll = new QScrollArea(&dlg);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setMaximumHeight(290);
+
+    auto* container = new QWidget(scroll);
+    auto* grid = new QGridLayout(container);
+    grid->setSpacing(8);
+    grid->setContentsMargins(2, 2, 2, 2);
+
+    std::function<void()> rebuildGrid = [&]() {
+        while (QLayoutItem* it = grid->takeAt(0)) {
+            if (QWidget* w = it->widget()) {
+                w->hide();
+                w->deleteLater();
+            }
+            delete it;
+        }
+        hint->setText(
+            stickersInOut.isEmpty()
+                ? "No stickers yet.\nSelect strokes with the Lasso and tap '+ Sticker' to save reusable drawings!"
+                : "Tap a sticker to place it on the page (right-click to delete):");
+
+        constexpr int cols = 3;
+        for (int i = 0; i < stickersInOut.size(); ++i) {
+            auto* card = new QPushButton(container);
+            card->setFixedSize(94, 94);
+            card->setIconSize(QSize(78, 78));
+            card->setIcon(QIcon(StickerStore::renderThumbnail(stickersInOut[i], 78)));
+            card->setCursor(Qt::PointingHandCursor);
+            card->setStyleSheet(
+                "QPushButton { background: #FFFFFF; border: 1.5px solid #E2E8F0;"
+                "  border-radius: 12px; padding: 6px; }"
+                "QPushButton:hover { border-color: #2563EB; background: #EFF6FF; }");
+            card->setContextMenuPolicy(Qt::CustomContextMenu);
+
+            QObject::connect(card, &QPushButton::clicked, &dlg, [&, i]() {
+                chosenIndex = i;
+                dlg.accept();
+            });
+            QObject::connect(card, &QPushButton::customContextMenuRequested, card,
+                             [&, card, i](const QPoint& pos) {
+                QMenu m(card);
+                QAction* delAct = m.addAction("Delete Sticker");
+                if (m.exec(card->mapToGlobal(pos)) == delAct) {
+                    stickersInOut.removeAt(i);
+                    didModifyList = true;
+                    rebuildGrid();
+                }
+            });
+            grid->addWidget(card, i / cols, i % cols);
+        }
+    };
+
+    rebuildGrid();
+    scroll->setWidget(container);
+    outer->addWidget(scroll);
+
+    auto* closeRow = new QHBoxLayout();
+    closeRow->addStretch(1);
+    auto* closeBtn = new QPushButton("Close", &dlg);
+    closeRow->addWidget(closeBtn);
+    outer->addLayout(closeRow);
+    QObject::connect(closeBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+
+    dlg.adjustSize();
+    dlg.move(anchorNearButton(anchorBtn, dlg.size(), edge, parentWindow));
+    dlg.exec();
+    return chosenIndex;
 }
 
 bool askCustomPageSize(QWidget* parent, qreal curW, qreal curH, qreal& outW, qreal& outH) {

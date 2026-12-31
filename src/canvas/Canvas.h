@@ -22,10 +22,22 @@ class Canvas : public QWidget {
     Q_OBJECT
 
 public:
+    enum class PdfImportLayout {
+        ExactPdf,
+        SideMarginRight,
+        SideMarginLeft,
+        SideMarginBoth,
+        InfiniteCanvas
+    };
+
     explicit Canvas(QWidget* parent = nullptr);
 
     PaperMode paperMode() const { return m_paperMode; }
     PaperPattern paperPattern() const { return m_paperPattern; }
+    InfiniteLock infiniteLock() const { return m_infiniteLock; }
+    bool isInfiniteMode() const {
+        return m_paperMode == PaperMode::Infinite || m_paperMode == PaperMode::HalfInfinite;
+    }
     ToolMode toolMode() const { return m_toolMode; }
     qreal pageWidthMm() const { return m_pageWidthMm; }
     qreal pageHeightMm() const { return m_pageHeightMm; }
@@ -34,12 +46,23 @@ public:
     PenType penType() const { return m_penType; }
     qreal pressureSensitivity() const { return m_pressureSensitivity; }
     qreal stabilization() const { return m_stabilization; }
+    LineStyle penLineStyle() const { return m_penLineStyle; }
+    QColor paperBgColor() const { return m_paperBgColor; }
+    QColor patternColor() const { return m_patternColor; }
     QColor markerColor() const { return m_markerColor; }
     qreal markerWidthMm() const { return m_markerWidthMm; }
     MarkerShape markerShape() const { return m_markerShape; }
     MarkerMode markerMode() const { return m_markerMode; }
+    QColor laserColor() const { return m_laserColor; }
+    int laserHoldMs() const { return m_laserHoldMs; }
     qreal eraserRadiusMm() const { return m_eraserRadiusMm; }
-    bool hasClipboard() const { return !m_clipboardStrokes.empty(); }
+    bool canUndo() const { return !m_undoStack.empty(); }
+    bool canRedo() const { return !m_redoStack.empty(); }
+    bool hasClipboard() const { return !m_clipboardStrokes.empty() || !m_clipboardImage.isNull(); }
+    bool hasStrokeSelection() const { return !m_selectedIndices.empty(); }
+    std::vector<Stroke> selectedStrokesCopy() const;
+    NoteDocument exportDocument(const QString& title) const;
+    void loadDocument(const NoteDocument& doc);
     qreal zoom() const { return m_zoom; }
     bool isZoomLocked() const { return m_zoomLocked; }
     EraserMode eraserMode() const { return m_eraserMode; }
@@ -53,17 +76,34 @@ public slots:
     void setPenType(PenType type);
     void setPressureSensitivity(qreal sensitivity);
     void setStabilization(qreal stabilization);
+    void setPenLineStyle(LineStyle style);
+    void setPaperBgColor(const QColor& color, bool recordUndo = true);
+    void setPatternColor(const QColor& color, bool recordUndo = true);
+    void setPaperColors(const QColor& bgColor, const QColor& patternColor, bool recordUndo = true);
     void setMarkerColor(const QColor& color);
     void setMarkerWidthMm(qreal widthMm);
     void setMarkerShape(MarkerShape shape);
     void setMarkerMode(MarkerMode mode);
+    void setLaserColor(const QColor& color);
+    void setLaserHoldMs(int ms);
+    void setLineSnapEnabled(bool enabled);
+    void setLineSnapHoldMs(int ms);
     void copySelection();
     void duplicateSelection();
     void pasteClipboard();
     void deleteSelection();
-    void setPaperMode(PaperMode mode);
-    void setCustomPageSizeMm(qreal widthMm, qreal heightMm);
-    void setPaperPattern(PaperPattern pattern);
+    void insertSticker(const Sticker& sticker);
+    void showToastMessage(const QString& text);
+    void insertImage(const QImage& image, const QString& toastLabel = "Image pasted");
+    void insertPdfPages(std::shared_ptr<QPdfDocument> pdfDoc, int startPage, int endPage,
+                        const QString& pdfSourcePath = QString());
+    void importPdfAsDocument(std::shared_ptr<QPdfDocument> pdfDoc, int startPage, int endPage,
+                             const QString& pdfSourcePath, PdfImportLayout layout,
+                             PaperPattern pattern);
+    void setPaperMode(PaperMode mode, bool recordUndo = true);
+    void setInfiniteLock(const InfiniteLock& lock, bool recordUndo = true);
+    void setCustomPageSizeMm(qreal widthMm, qreal heightMm, bool recordUndo = true);
+    void setPaperPattern(PaperPattern pattern, bool recordUndo = true);
     void setZoom(qreal zoom);
     void setZoomLocked(bool locked);
     void goToCenter();
@@ -81,7 +121,10 @@ signals:
     void eraserPopupRequested();
     void penButtonDetected(int slot, int bindCode, const QString& label);
     void selectionUiChanged(bool showBar, const QRect& selectionScreenRect,
-                            bool hasSelection, bool hasClipboard);
+                            bool hasSelection, bool hasStrokeSelection, bool hasClipboard);
+    void undoRedoStateChanged(bool canUndo, bool canRedo);
+    void paperStyleChanged();
+    void documentModified();
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -115,12 +158,23 @@ private:
     // Undo / Redo + feedback toast.
     void pushAddStrokeUndo();
     void pushUndoSnapshot(std::vector<Stroke> snapshot);
+    void pushPaperStyleUndo();
+    void pushImagesUndo();
+    void applyPaperStyleEntry(const UndoEntry& entry);
+    void emitUndoRedoState();
     void showToast(const QString& text);
 
     // Stroke, Eraser & Lasso lifecycle.
     void beginStroke(const QPointF& worldPos, qreal pressure);
     void continueStroke(const QPointF& worldPos, qreal pressure);
     void endStroke();
+    void beginLaser(const QPointF& worldPos);
+    void continueLaser(const QPointF& worldPos);
+    void endLaser();
+    void tickLaserFade();
+    void triggerHoldLineSnap();
+    void updateSnappedLineEnd(const QPointF& rawWorldPos);
+    void updateSnappedRect(const QPointF& rawWorldPos);
     void beginErase(const QPointF& worldPos);
     void continueErase(const QPointF& worldPos);
     void endErase();
@@ -139,6 +193,32 @@ private:
     void beginSelectionRotate(const QPointF& worldPos);
     void continueSelectionRotate(const QPointF& worldPos);
     void endSelectionRotate();
+    const Stroke* singleSelectedLine() const;
+    void beginLineEndpointEdit(int endpointIdx, const QPointF& worldPos);
+    void continueLineEndpointEdit(const QPointF& worldPos);
+    void endLineEndpointEdit();
+    const Stroke* singleSelectedRect() const;
+    QPointF rectRotateHandleScreenPos(const Stroke& rectStroke, const QPointF& origin, qreal ppm) const;
+    void beginRectCornerResize(int cornerIdx, const QPointF& worldPos);
+    void continueRectCornerResize(const QPointF& worldPos);
+    void endRectCornerResize();
+    void beginRectRotate(const QPointF& worldPos);
+    void continueRectRotate(const QPointF& worldPos);
+    void endRectRotate();
+    int hitTestImageAt(const QPointF& worldPos) const;
+    QPointF imageRotateHandleScreenPos(const CanvasImage& img, const QPointF& origin, qreal ppm) const;
+    void beginImageDrag(const QPointF& worldPos);
+    void continueImageDrag(const QPointF& worldPos);
+    void endImageDrag();
+    void beginImageResize(int cornerIdx, const QPointF& worldPos);
+    void continueImageResize(const QPointF& worldPos);
+    void endImageResize();
+    void beginImageRotate(const QPointF& worldPos);
+    void continueImageRotate(const QPointF& worldPos);
+    void endImageRotate();
+    void refreshSharpPdfTile(CanvasImage& ci, const QRectF& visWorld, qreal ppm, qreal dpr);
+    QPointF snapEndpointRelativeToPivot(const QPointF& pivotMm, const QPointF& rawEndMm,
+                                        qreal& outAngleDeg, bool& outAxisLocked) const;
     QPointF rotationHandleScreenPos(const QPointF& origin, qreal ppm) const;
     void notifySelectionUi(const QPointF& origin, qreal ppm);
     void clearSelection();
@@ -154,10 +234,15 @@ private:
     PenType m_penType = PenType::Stylus;
     qreal m_pressureSensitivity = 0.50;
     qreal m_stabilization = 0.35;
+    LineStyle m_penLineStyle = LineStyle::Solid;
+    QColor m_paperBgColor = QColor("#FFFFFF");
+    QColor m_patternColor = QColor("#D0DCEB");
     QColor m_markerColor = QColor("#FACC15");
     qreal m_markerWidthMm = 4.5;
     MarkerShape m_markerShape = MarkerShape::Chisel;
     MarkerMode m_markerMode = MarkerMode::Free;
+    QColor m_laserColor = QColor("#EF4444");
+    int m_laserHoldMs = 850;
     qreal m_eraserRadiusMm = 1.8;
 
     qreal m_pageWidthMm = 210.0;
@@ -168,13 +253,58 @@ private:
     bool m_zoomLocked = false;
     QPointF m_panMm{0.0, -1e6}; // Clamped to halfInfiniteMinPanY() on first resize/show
 
-    // Strokes & tool interaction state.
+    // Strokes, pasted images/PDFs & tool interaction state.
     std::vector<Stroke> m_strokes;
+    std::vector<CanvasImage> m_images;
+    int m_selectedImageIndex = -1;
+    bool m_isDraggingImage = false;
+    QPointF m_imageDragUnsnappedCenterMm;
+    bool m_hasSnapGuideX = false;
+    qreal m_snapGuideXMm = 0.0;
+    bool m_hasSnapGuideY = false;
+    qreal m_snapGuideYMm = 0.0;
+    int m_editingImageCorner = -1;
+    bool m_isRotatingImage = false;
+    qreal m_imageAspectRatio = 1.0;
+    QImage m_clipboardImage;
+    qreal m_clipboardImageHalfW = 40.0;
+    qreal m_clipboardImageHalfH = 30.0;
     Stroke m_activeStroke;
     QPointF m_filteredStrokePos;
     QPointF m_lastRawStrokePos;
     qreal m_filteredPressure = 0.5;
     bool m_isDrawing = false;
+
+    // Temporary Laser Pointer trails (zero impact on m_strokes, m_inkCache, or Undo!).
+    struct LaserStroke {
+        std::vector<QPointF> pointsMm;
+        QColor color;
+    };
+    std::vector<LaserStroke> m_laserStrokes;
+    bool m_isLaserDrawing = false;
+    qreal m_laserOpacity = 1.0;
+    QPointF m_laserTipWorldMm;
+    QElapsedTimer m_laserActivityTimer;
+    QTimer m_laserFadeTimer;
+
+    // Hold-to-snap shape & line state.
+    bool m_lineSnapEnabled = true;
+    int m_lineSnapHoldMs = 450;
+    QTimer m_holdSnapTimer;
+    QPointF m_holdAnchorWorldMm;
+    bool m_isLineSnapped = false;
+    bool m_isRectSnapped = false;
+    bool m_isShapeSnapped = false;
+    QPointF m_snapLineStartMm;
+    qreal m_snapLinePressure = 0.5;
+    qreal m_snapLineAngleDeg = 0.0;
+    bool m_snapLineAxisLocked = false;
+    QPointF m_snapRectCenterMm;
+    qreal m_snapRectInitHalfW = 0.0;
+    qreal m_snapRectInitHalfH = 0.0;
+    qreal m_snapRectInitAngleRad = 0.0;
+    qreal m_snapRectHoldStartDist = 1.0;
+    qreal m_snapRectHoldStartAngle = 0.0;
     bool m_isErasing = false;
     QPointF m_eraserWorldPos;
     QPolygonF m_lassoWorldPoints;
@@ -183,6 +313,11 @@ private:
     bool m_isSelectingLasso = false;
     bool m_isDraggingSelection = false;
     bool m_isRotatingSelection = false;
+    int m_editingLineEndpoint = -1; // -1 = none, 0 or 1 = dragging that endpoint of a selected straight line
+    int m_editingRectCorner = -1;   // -1 = none, 0..3 = resizing that corner of a selected rectangle
+    bool m_isRotatingRect = false;
+    QPointF m_rectOppCornerMm;
+    qreal m_rectInitAngleRad = 0.0;
     QPointF m_lastDragWorldPos;
     QPointF m_rotateCenterMm;
     qreal m_rotateStartAngleRad = 0.0;
@@ -197,6 +332,7 @@ private:
     bool m_lastSelBarVisible = false;
     QRect m_lastSelScreenRect;
     bool m_lastSelHasSelection = false;
+    bool m_lastSelHasStrokes = false;
     bool m_lastSelHasClipboard = false;
 
     // Middle-mouse pan state.
@@ -263,4 +399,6 @@ private:
 
     QString m_toastText;
     QTimer m_toastTimer;
+    QImage m_noteCoverImage;
+    InfiniteLock m_infiniteLock;
 };

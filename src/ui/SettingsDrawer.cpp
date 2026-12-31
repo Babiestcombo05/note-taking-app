@@ -5,7 +5,9 @@
 #include "ui/ToolDialogs.h"
 
 #include <QCheckBox>
+#include <QColorDialog>
 #include <QComboBox>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
@@ -13,6 +15,7 @@
 #include <QScrollBar>
 #include <QScroller>
 #include <QScrollerProperties>
+#include <QSlider>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -134,7 +137,105 @@ SettingsDrawer::SettingsDrawer(Canvas* canvas, AppSettings* settings, QWidget* p
     paperModeBox->setCurrentIndex(m_lastPaperIndex);
     layout->addWidget(paperModeBox);
 
-    connect(paperModeBox, &QComboBox::activated, this, [this, paperModeBox](int idx) {
+    // Customizable Infinite Canvas direction locks (block any combination of Top/Bottom/Left/Right).
+    auto* dirBox = new QWidget(content);
+    auto* dirLay = new QVBoxLayout(dirBox);
+    dirLay->setContentsMargins(0, 4, 0, 2);
+    dirLay->setSpacing(6);
+
+    auto* dirTitle = new QLabel("Block Scroll Directions:", dirBox);
+    dirTitle->setStyleSheet("font-size: 12px; font-weight: 600; color: #475569;");
+    dirLay->addWidget(dirTitle);
+
+    const QString dirBtnStyle =
+        "QPushButton {"
+        "  background: #F1F5F9;"
+        "  color: #334155;"
+        "  border: 1px solid #CBD5E1;"
+        "  border-radius: 7px;"
+        "  padding: 6px 4px;"
+        "  font-size: 11px;"
+        "  font-weight: 600;"
+        "}"
+        "QPushButton:hover { background: #E2E8F0; }"
+        "QPushButton:checked {"
+        "  background: #2563EB;"
+        "  color: #FFFFFF;"
+        "  border-color: #1D4ED8;"
+        "}";
+
+    auto* dirGrid = new QGridLayout();
+    dirGrid->setContentsMargins(0, 0, 0, 0);
+    dirGrid->setSpacing(6);
+
+    auto* blockTopBtn = new QPushButton("↑ Top", dirBox);
+    auto* blockBottomBtn = new QPushButton("↓ Bottom", dirBox);
+    auto* blockLeftBtn = new QPushButton("← Left", dirBox);
+    auto* blockRightBtn = new QPushButton("→ Right", dirBox);
+    for (auto* b : {blockTopBtn, blockBottomBtn, blockLeftBtn, blockRightBtn}) {
+        b->setCheckable(true);
+        b->setCursor(Qt::PointingHandCursor);
+        b->setFocusPolicy(Qt::NoFocus);
+        b->setStyleSheet(dirBtnStyle);
+    }
+    dirGrid->addWidget(blockTopBtn, 0, 0);
+    dirGrid->addWidget(blockBottomBtn, 0, 1);
+    dirGrid->addWidget(blockLeftBtn, 1, 0);
+    dirGrid->addWidget(blockRightBtn, 1, 1);
+    dirLay->addLayout(dirGrid);
+
+    auto* dirSummary = new QLabel(dirBox);
+    dirSummary->setStyleSheet("font-size: 11px; color: #64748B;");
+    dirLay->addWidget(dirSummary);
+    layout->addWidget(dirBox);
+
+    auto syncDirUi = [this, dirBox, blockTopBtn, blockBottomBtn, blockLeftBtn, blockRightBtn, dirSummary]() {
+        const bool inf = m_canvas->isInfiniteMode();
+        dirBox->setVisible(inf);
+        if (!inf) return;
+        const InfiniteLock lk = m_canvas->infiniteLock();
+        blockTopBtn->blockSignals(true);
+        blockBottomBtn->blockSignals(true);
+        blockLeftBtn->blockSignals(true);
+        blockRightBtn->blockSignals(true);
+        blockTopBtn->setChecked(lk.blockTop);
+        blockBottomBtn->setChecked(lk.blockBottom);
+        blockLeftBtn->setChecked(lk.blockLeft);
+        blockRightBtn->setChecked(lk.blockRight);
+        blockTopBtn->blockSignals(false);
+        blockBottomBtn->blockSignals(false);
+        blockLeftBtn->blockSignals(false);
+        blockRightBtn->blockSignals(false);
+
+        QStringList freeDirs, blockedDirs;
+        (lk.blockTop ? blockedDirs : freeDirs) << "↑";
+        (lk.blockBottom ? blockedDirs : freeDirs) << "↓";
+        (lk.blockLeft ? blockedDirs : freeDirs) << "←";
+        (lk.blockRight ? blockedDirs : freeDirs) << "→";
+        if (blockedDirs.isEmpty()) {
+            dirSummary->setText("Free in all 4 directions (↑ ↓ ← →)");
+        } else if (freeDirs.isEmpty()) {
+            dirSummary->setText("All 4 directions locked to page frame");
+        } else {
+            dirSummary->setText(QString("Free: %1   •   Blocked: %2")
+                                    .arg(freeDirs.join(" "), blockedDirs.join(" ")));
+        }
+    };
+    syncDirUi();
+
+    auto applyDirButtons = [this, blockTopBtn, blockBottomBtn, blockLeftBtn, blockRightBtn]() {
+        InfiniteLock lk;
+        lk.blockTop = blockTopBtn->isChecked();
+        lk.blockBottom = blockBottomBtn->isChecked();
+        lk.blockLeft = blockLeftBtn->isChecked();
+        lk.blockRight = blockRightBtn->isChecked();
+        m_canvas->setInfiniteLock(lk, true);
+    };
+    for (auto* b : {blockTopBtn, blockBottomBtn, blockLeftBtn, blockRightBtn}) {
+        connect(b, &QPushButton::clicked, this, applyDirButtons);
+    }
+
+    connect(paperModeBox, &QComboBox::activated, this, [this, paperModeBox, syncDirUi](int idx) {
         if (idx == 0) {
             m_canvas->setPaperMode(PaperMode::A4);
             m_lastPaperIndex = 0;
@@ -154,6 +255,7 @@ SettingsDrawer::SettingsDrawer(Canvas* canvas, AppSettings* settings, QWidget* p
             m_canvas->setPaperMode(PaperMode::Infinite);
             m_lastPaperIndex = 3;
         }
+        syncDirUi();
     });
 
     layout->addWidget(new QLabel("Pattern:", content));
@@ -174,6 +276,125 @@ SettingsDrawer::SettingsDrawer(Canvas* canvas, AppSettings* settings, QWidget* p
         default: break;
         }
     });
+
+    // --- Paper & Line/Grid Colors ---
+    const QColor initBg = m_settings->paperBgColor();
+    const QColor initPat = m_settings->patternColor();
+    m_canvas->setPaperBgColor(initBg, false);
+    m_canvas->setPatternColor(initPat, false);
+
+    auto styleSwatchBtn = [](QPushButton* btn, const QColor& c) {
+        btn->setStyleSheet(
+            QString("QPushButton { background: %1; border: 1.5px solid #94A3B8;"
+                    "  border-radius: 7px; padding: 0px; }"
+                    "QPushButton:hover { border-color: #2563EB; }")
+                .arg(c.name()));
+    };
+
+    auto* bgRow = new QHBoxLayout();
+    bgRow->addWidget(new QLabel("Paper Color:", content), 1);
+    auto* bgSwatch = new QPushButton(content);
+    bgSwatch->setFixedSize(46, 26);
+    bgSwatch->setCursor(Qt::PointingHandCursor);
+    bgSwatch->setToolTip("Click to choose canvas background color");
+    styleSwatchBtn(bgSwatch, initBg);
+    bgRow->addWidget(bgSwatch);
+    layout->addLayout(bgRow);
+
+    // Quick paper theme chips (White, Cream, Dark).
+    auto* themeRow = new QHBoxLayout();
+    themeRow->setSpacing(6);
+    auto* whiteChip = new QPushButton("White", content);
+    auto* creamChip = new QPushButton("Cream", content);
+    auto* darkChip = new QPushButton("Dark", content);
+    for (auto* b : {whiteChip, creamChip, darkChip}) {
+        b->setFixedHeight(26);
+        b->setStyleSheet(
+            "QPushButton { background: #F8FAFC; color: #0F172A; border: 1px solid #CBD5E1;"
+            "  border-radius: 6px; padding: 2px 6px; font-size: 11px; }"
+            "QPushButton:hover { background: #E2E8F0; }");
+        themeRow->addWidget(b);
+    }
+    layout->addLayout(themeRow);
+
+    auto* patRow = new QHBoxLayout();
+    patRow->addWidget(new QLabel("Line / Grid Color:", content), 1);
+    auto* patSwatch = new QPushButton(content);
+    patSwatch->setFixedSize(46, 26);
+    patSwatch->setCursor(Qt::PointingHandCursor);
+    patSwatch->setToolTip("Click to choose lined/grid/dotted pattern color");
+    styleSwatchBtn(patSwatch, initPat);
+    patRow->addWidget(patSwatch);
+    layout->addLayout(patRow);
+
+    auto applyPaperColors = [this, bgSwatch, patSwatch, styleSwatchBtn](const QColor& bg, const QColor& pat) {
+        m_canvas->setPaperColors(bg, pat, true);
+        m_settings->setPaperBgColor(bg);
+        m_settings->setPatternColor(pat);
+        styleSwatchBtn(bgSwatch, bg);
+        styleSwatchBtn(patSwatch, pat);
+    };
+
+    connect(bgSwatch, &QPushButton::clicked, this, [this, bgSwatch, styleSwatchBtn]() {
+        const QColor chosen = QColorDialog::getColor(m_canvas->paperBgColor(), window(), "Choose Canvas Background Color");
+        if (chosen.isValid()) {
+            m_canvas->setPaperBgColor(chosen, true);
+            m_settings->setPaperBgColor(chosen);
+            styleSwatchBtn(bgSwatch, chosen);
+        }
+    });
+    connect(patSwatch, &QPushButton::clicked, this, [this, patSwatch, styleSwatchBtn]() {
+        const QColor chosen = QColorDialog::getColor(m_canvas->patternColor(), window(), "Choose Line / Grid Color");
+        if (chosen.isValid()) {
+            m_canvas->setPatternColor(chosen, true);
+            m_settings->setPatternColor(chosen);
+            styleSwatchBtn(patSwatch, chosen);
+        }
+    });
+    connect(whiteChip, &QPushButton::clicked, this, [applyPaperColors]() {
+        applyPaperColors(QColor("#FFFFFF"), QColor("#D0DCEB"));
+    });
+    connect(creamChip, &QPushButton::clicked, this, [applyPaperColors]() {
+        applyPaperColors(QColor("#FDFBF2"), QColor("#DDD6C4"));
+    });
+    connect(darkChip, &QPushButton::clicked, this, [applyPaperColors]() {
+        applyPaperColors(QColor("#1E293B"), QColor("#334155"));
+    });
+
+    // Keep SettingsDrawer controls & AppSettings in sync when Undo/Redo or Load changes paper style!
+    connect(m_canvas, &Canvas::paperStyleChanged, this,
+            [this, paperModeBox, patternBox, bgSwatch, patSwatch, styleSwatchBtn, syncDirUi]() {
+        m_lastPaperIndex = static_cast<int>(m_canvas->paperMode());
+        paperModeBox->blockSignals(true);
+        paperModeBox->setCurrentIndex(m_lastPaperIndex);
+        paperModeBox->blockSignals(false);
+        patternBox->blockSignals(true);
+        patternBox->setCurrentIndex(static_cast<int>(m_canvas->paperPattern()));
+        patternBox->blockSignals(false);
+        styleSwatchBtn(bgSwatch, m_canvas->paperBgColor());
+        styleSwatchBtn(patSwatch, m_canvas->patternColor());
+        m_settings->setPaperBgColor(m_canvas->paperBgColor());
+        m_settings->setPatternColor(m_canvas->patternColor());
+        syncDirUi();
+    });
+
+    // --- EXPORT ---
+    addHeader("EXPORT");
+    auto* exportBtn = new QPushButton("Export Note… (PDF, PNG, JPEG, WebP, SVG)", content);
+    exportBtn->setCursor(Qt::PointingHandCursor);
+    exportBtn->setStyleSheet(
+        "QPushButton {"
+        "  background: #EFF6FF;"
+        "  color: #1D4ED8;"
+        "  border: 1px solid #93C5FD;"
+        "  border-radius: 8px;"
+        "  padding: 8px 10px;"
+        "  font-size: 12.5px;"
+        "  font-weight: 700;"
+        "}"
+        "QPushButton:hover { background: #DBEAFE; border-color: #2563EB; }");
+    connect(exportBtn, &QPushButton::clicked, this, &SettingsDrawer::exportNoteRequested);
+    layout->addWidget(exportBtn);
 
     // --- ZOOM ---
     addHeader("ZOOM");
@@ -225,6 +446,43 @@ SettingsDrawer::SettingsDrawer(Canvas* canvas, AppSettings* settings, QWidget* p
         const auto edge = static_cast<BarEdge>(std::clamp(idx, 0, 3));
         m_settings->setBarEdge(edge);
         emit barEdgeChanged(edge);
+    });
+
+    // --- DRAWING ---
+    addHeader("DRAWING");
+    const bool snapOn = m_settings->lineSnapEnabled();
+    const int snapMs = m_settings->lineSnapHoldMs();
+    m_canvas->setLineSnapEnabled(snapOn);
+    m_canvas->setLineSnapHoldMs(snapMs);
+
+    auto* snapCb = new QCheckBox("Hold to snap shapes & lines", content);
+    snapCb->setChecked(snapOn);
+    layout->addWidget(snapCb);
+
+    auto* holdRow = new QHBoxLayout();
+    holdRow->addWidget(new QLabel("Hold delay:", content));
+    auto* holdValLbl = new QLabel(QString("%1 s").arg(snapMs / 1000.0, 0, 'f', 2), content);
+    holdValLbl->setStyleSheet("color: #2563EB; font-weight: 600;");
+    holdRow->addStretch(1);
+    holdRow->addWidget(holdValLbl);
+    layout->addLayout(holdRow);
+
+    auto* holdSlider = new QSlider(Qt::Horizontal, content);
+    holdSlider->setRange(200, 1200);
+    holdSlider->setSingleStep(50);
+    holdSlider->setValue(snapMs);
+    holdSlider->setEnabled(snapOn);
+    layout->addWidget(holdSlider);
+
+    connect(snapCb, &QCheckBox::toggled, this, [this, holdSlider](bool on) {
+        m_canvas->setLineSnapEnabled(on);
+        m_settings->setLineSnapEnabled(on);
+        holdSlider->setEnabled(on);
+    });
+    connect(holdSlider, &QSlider::valueChanged, this, [this, holdValLbl](int ms) {
+        holdValLbl->setText(QString("%1 s").arg(ms / 1000.0, 0, 'f', 2));
+        m_canvas->setLineSnapHoldMs(ms);
+        m_settings->setLineSnapHoldMs(ms);
     });
 
     // --- STYLUS BUTTONS (brand-agnostic) ---

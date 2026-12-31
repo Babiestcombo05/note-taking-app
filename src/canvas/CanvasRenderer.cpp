@@ -19,17 +19,19 @@ struct DotRowCache {
     qreal stepPx = 0.0;
     qreal radiusPx = 0.0;
     qreal dpr = 0.0;
+    QColor color;
     int widthLogical = 0;
     qreal padLogical = 0.0;
     qreal centerYLogical = 0.0;
 };
 
 const DotRowCache& getDotRowStrip(int neededWidthLogical, qreal stepPx,
-                                  qreal radiusPx, qreal dpr) {
+                                  qreal radiusPx, qreal dpr, const QColor& dotColor) {
     static DotRowCache cache;
     const bool valid =
         !cache.strip.isNull() &&
         cache.widthLogical >= neededWidthLogical &&
+        cache.color == dotColor &&
         std::abs(cache.stepPx - stepPx) < 1e-4 &&
         std::abs(cache.radiusPx - radiusPx) < 1e-4 &&
         std::abs(cache.dpr - dpr) < 1e-4;
@@ -50,7 +52,7 @@ const DotRowCache& getDotRowStrip(int neededWidthLogical, qreal stepPx,
     QPainter p(&cache.strip);
     p.setRenderHint(QPainter::Antialiasing, true);
     p.setPen(Qt::NoPen);
-    p.setBrush(QColor("#B8C4D4"));
+    p.setBrush(dotColor);
     const qreal cy = hLogical * 0.5;
     for (qreal x = 0.0; x <= allocWidth + stepPx; x += stepPx) {
         p.drawEllipse(QPointF(pad + x, cy), radiusPx, radiusPx);
@@ -59,6 +61,7 @@ const DotRowCache& getDotRowStrip(int neededWidthLogical, qreal stepPx,
     cache.stepPx = stepPx;
     cache.radiusPx = radiusPx;
     cache.dpr = dpr;
+    cache.color = dotColor;
     cache.widthLogical = allocWidth;
     cache.padLogical = pad;
     cache.centerYLogical = cy;
@@ -70,20 +73,33 @@ namespace CanvasRenderer {
 
 void applyClipForPaperMode(QPainter& painter, PaperMode mode,
                            const QPointF& origin, qreal ppm,
-                           qreal pageWidthMm, qreal pageHeightMm) {
+                           qreal pageWidthMm, qreal pageHeightMm,
+                           const InfiniteLock& infiniteLock) {
     if (mode == PaperMode::A4 || mode == PaperMode::Custom) {
         painter.setClipRect(QRectF(origin.x(), origin.y(),
                                    pageWidthMm * ppm, pageHeightMm * ppm));
-    } else if (mode == PaperMode::HalfInfinite) {
-        // Allow writing across the entire open top margin too (3 lines above y = 0).
-        painter.setClipRect(QRectF(-1e6, origin.y() - 24.0 * ppm, 2e6, 2e6));
+    } else if (mode == PaperMode::HalfInfinite || mode == PaperMode::Infinite) {
+        constexpr qreal kHeadroomMm = 24.0;
+        const bool lockTop = (mode == PaperMode::HalfInfinite) || infiniteLock.blockTop;
+        const bool lockBottom = (mode == PaperMode::Infinite) && infiniteLock.blockBottom;
+        const bool lockLeft = (mode == PaperMode::Infinite) && infiniteLock.blockLeft;
+        const bool lockRight = (mode == PaperMode::Infinite) && infiniteLock.blockRight;
+
+        if (lockTop || lockBottom || lockLeft || lockRight) {
+            const qreal left = lockLeft ? (origin.x() - kHeadroomMm * ppm) : -1e6;
+            const qreal right = lockRight ? (origin.x() + (pageWidthMm + kHeadroomMm) * ppm) : 1e6;
+            const qreal top = lockTop ? (origin.y() - kHeadroomMm * ppm) : -1e6;
+            const qreal bottom = lockBottom ? (origin.y() + (pageHeightMm + kHeadroomMm) * ppm) : 1e6;
+            painter.setClipRect(QRectF(QPointF(left, top), QPointF(right, bottom)));
+        }
     }
 }
 
 void drawPattern(QPainter& painter, PaperMode mode, PaperPattern pattern,
                  const QPointF& origin, qreal ppm,
                  const QRectF& regionMm, qreal pageWidthMm, qreal pageHeightMm,
-                 bool drawMarginLine) {
+                 bool drawMarginLine, const QColor& patternColor) {
+    (void)mode;
     if (pattern == PaperPattern::Blank || regionMm.isEmpty()) {
         return;
     }
@@ -111,7 +127,7 @@ void drawPattern(QPainter& painter, PaperMode mode, PaperPattern pattern,
 
         const bool prevAA = painter.testRenderHint(QPainter::Antialiasing);
         painter.setRenderHint(QPainter::Antialiasing, false);
-        painter.setPen(QPen(QColor("#CFE0F5"), std::max(0.8, 0.25 * ppm)));
+        painter.setPen(QPen(patternColor, std::max(0.8, 0.25 * ppm)));
         painter.drawLines(lines);
 
         if (drawMarginLine && pageWidthMm > 40.0) {
@@ -148,7 +164,7 @@ void drawPattern(QPainter& painter, PaperMode mode, PaperPattern pattern,
 
         const bool prevAA = painter.testRenderHint(QPainter::Antialiasing);
         painter.setRenderHint(QPainter::Antialiasing, false);
-        painter.setPen(QPen(QColor("#DCE5F0"), std::max(0.7, 0.2 * ppm)));
+        painter.setPen(QPen(patternColor, std::max(0.7, 0.2 * ppm)));
         painter.drawLines(lines);
         painter.setRenderHint(QPainter::Antialiasing, prevAA);
         break;
@@ -167,7 +183,7 @@ void drawPattern(QPainter& painter, PaperMode mode, PaperPattern pattern,
         const int neededW = static_cast<int>(std::ceil(spanPx)) + 2;
         const qreal dpr = painter.device() ? painter.device()->devicePixelRatioF() : 1.0;
 
-        const DotRowCache& row = getDotRowStrip(neededW, stepPx, radiusPx, dpr);
+        const DotRowCache& row = getDotRowStrip(neededW, stepPx, radiusPx, dpr, patternColor);
         const qreal drawWLogical = std::min<qreal>(spanPx + 2.0 * row.padLogical,
                                                    row.strip.width() / dpr);
         const QRectF srcRect(0.0, 0.0, drawWLogical * dpr, row.strip.height());
@@ -197,13 +213,15 @@ void drawPaperBackground(QPainter& painter, const QRect& widgetRect,
                          PaperMode mode, PaperPattern pattern,
                          const QPointF& origin, qreal ppm, qreal zoom,
                          qreal pageWidthMm, qreal pageHeightMm,
-                         const QPointF& homeWorldPt) {
+                         const QPointF& homeWorldPt,
+                         const QColor& bgColor, const QColor& patternColor) {
     const QRectF visWorld((QPointF(0.0, 0.0) - origin) / ppm,
                           (QPointF(widgetRect.width(), widgetRect.height()) - origin) / ppm);
 
     if (mode == PaperMode::Infinite) {
-        painter.fillRect(widgetRect, Qt::white);
-        drawPattern(painter, mode, pattern, origin, ppm, visWorld, pageWidthMm, pageHeightMm, false);
+        painter.fillRect(widgetRect, bgColor);
+        drawPattern(painter, mode, pattern, origin, ppm, visWorld,
+                    pageWidthMm, pageHeightMm, false, patternColor);
 
         // Subtle center anchor crosshair.
         const QPointF homePx = origin + homeWorldPt * ppm;
@@ -219,17 +237,16 @@ void drawPaperBackground(QPainter& painter, const QRect& widgetRect,
     }
 
     if (mode == PaperMode::HalfInfinite) {
-        // Seamless full-white paper with NO grey top bar!
-        // Pattern extends cleanly into the extra 3 lines/grid rows above y = 0.
-        painter.fillRect(widgetRect, Qt::white);
+        // Seamless full-paper surface with NO grey top bar!
+        painter.fillRect(widgetRect, bgColor);
         drawPattern(painter, mode, pattern, origin, ppm, visWorld,
-                    pageWidthMm, pageHeightMm, false);
+                    pageWidthMm, pageHeightMm, false, patternColor);
 
         // Subtle faint center tick right at y = 0 so you always feel the top start point.
         const qreal topPx = origin.y();
         if (topPx >= -8.0 && topPx <= widgetRect.height() + 8.0) {
             const qreal centerX = origin.x() + homeWorldPt.x() * ppm;
-            painter.setPen(QPen(QColor("#CBD5E1"), 1.2));
+            painter.setPen(QPen(patternColor.darker(115), 1.2));
             painter.drawLine(QPointF(centerX - 10.0, topPx), QPointF(centerX + 10.0, topPx));
         }
         return;
@@ -245,7 +262,7 @@ void drawPaperBackground(QPainter& painter, const QRect& widgetRect,
     painter.drawRoundedRect(paper.translated(0.0, 4.0 * zoom), 4.0, 4.0);
 
     painter.setPen(QPen(QColor("#D0D5DD"), 1.0));
-    painter.setBrush(Qt::white);
+    painter.setBrush(bgColor);
     painter.drawRoundedRect(paper, 2.0, 2.0);
 
     const QRectF visPaperPx = paper.intersected(QRectF(widgetRect));
@@ -260,7 +277,8 @@ void drawPaperBackground(QPainter& painter, const QRect& widgetRect,
 
     painter.save();
     painter.setClipRect(paper);
-    drawPattern(painter, mode, pattern, origin, ppm, clippedMm, pageWidthMm, pageHeightMm, true);
+    drawPattern(painter, mode, pattern, origin, ppm, clippedMm,
+                pageWidthMm, pageHeightMm, true, patternColor);
     painter.restore();
 }
 
@@ -326,8 +344,11 @@ void drawStroke(QPainter& painter, const Stroke& stroke,
         return;
     }
 
-    // Fast single-path smooth quadratic curve for uniform-width pens (Marker / 0% sensitivity).
-    const bool uniformWidth = isHighlighter || (sens < 0.02 && stroke.penType != PenType::Fountain);
+    // Fast single-path smooth quadratic curve for uniform-width pens, Marker,
+    // and Dashed / Dotted pens (single path guarantees uniform dash/dot spacing!).
+    const bool isStyledDash = (!isHighlighter && stroke.lineStyle != LineStyle::Solid);
+    const bool uniformWidth =
+        isHighlighter || isStyledDash || (sens < 0.02 && stroke.penType != PenType::Fountain);
     if (uniformWidth) {
         QPainterPath path(p0);
         if (n == 2) {
@@ -357,6 +378,15 @@ void drawStroke(QPainter& painter, const Stroke& stroke,
             }
         }
         QPen pen(inkColor, widthForPoint(0, 0.5), Qt::SolidLine, cap, join);
+        if (isStyledDash) {
+            pen.setStyle(Qt::CustomDashLine);
+            if (stroke.lineStyle == LineStyle::Dashed) {
+                pen.setDashPattern({3.4, 2.5});
+            } else {
+                // Dotted: crisp circular dots with RoundCap.
+                pen.setDashPattern({0.05, 2.5});
+            }
+        }
         painter.setBrush(Qt::NoBrush);
         painter.setPen(pen);
         painter.drawPath(path);

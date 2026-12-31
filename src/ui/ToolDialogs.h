@@ -22,6 +22,7 @@ struct PenSettingsState {
     PenType penType = PenType::Stylus;
     qreal pressureSensitivity = 0.50;
     qreal stabilization = 0.35;
+    LineStyle lineStyle = LineStyle::Solid;
 };
 
 struct MarkerSettingsState {
@@ -51,6 +52,15 @@ PenDialogResult showMarkerSettings(QWidget* parentWindow, QWidget* anchorBtn, Ba
 // Opens the Eraser Settings popup (Whole Stroke, Partial, Lasso Erase + radius slider).
 EraserDialogResult showEraserSettings(QWidget* parentWindow, QWidget* anchorBtn, BarEdge edge,
                                       EraserMode currentMode, qreal currentRadiusMm);
+
+// Opens the Laser Pointer Settings popup (color swatches + fade delay slider).
+bool showLaserSettings(QWidget* parentWindow, QWidget* anchorBtn, BarEdge edge,
+                       QColor& colorInOut, int& holdMsInOut);
+
+// Opens the Sticker Picker popup; returns index of chosen sticker (>= 0) or -1 if cancelled.
+// Deletes any stickers the user removes directly from the picker.
+int showStickerPicker(QWidget* parentWindow, QWidget* anchorBtn, BarEdge edge,
+                      QList<Sticker>& stickersInOut, bool& didModifyList);
 
 // Opens the Custom Paper Size dialog (width & height in mm + quick presets).
 bool askCustomPageSize(QWidget* parent, qreal curW, qreal curH, qreal& outW, qreal& outH);

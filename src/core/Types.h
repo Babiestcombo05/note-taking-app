@@ -1,10 +1,14 @@
 #pragma once
 
 #include <QColor>
+#include <QImage>
 #include <QPointF>
 #include <QRectF>
 
+#include <memory>
 #include <vector>
+
+class QPdfDocument;
 
 enum class PaperMode {
     A4,
@@ -24,7 +28,8 @@ enum class ToolMode {
     Pen,
     Marker,
     Eraser,
-    Lasso // Select strokes with a loop and drag/rotate/copy/duplicate them
+    Lasso, // Select strokes with a loop and drag/rotate/copy/duplicate/save as sticker
+    Laser  // Temporary glowing pointer beam that fades out smoothly when you stop writing
 };
 
 enum class EraserMode {
@@ -38,6 +43,19 @@ enum class PenType {
     Ballpoint = 1,   // Nearly uniform crisp ink (minimal pressure variation)
     Fountain = 2,    // Expressive pressure-driven thick/thin + natural tapers
     Highlighter = 3  // Translucent marker stroke
+};
+
+enum class LineStyle {
+    Solid = 0,
+    Dashed = 1,
+    Dotted = 2
+};
+
+enum class StrokeShapeKind {
+    Freehand = 0,
+    Line = 1,
+    Rectangle = 2,
+    Ellipse = 3 // Covers both Circle (halfW == halfH) and Ellipse
 };
 
 enum class MarkerShape {
@@ -80,6 +98,7 @@ struct PenPreset {
     PenType penType = PenType::Stylus;
     qreal pressureSensitivity = 0.50; // 0.0 (uniform) .. 1.0 (maximum dynamic range)
     qreal stabilization = 0.35;       // 0.0 (raw input) .. 1.0 (strong smoothing)
+    LineStyle lineStyle = LineStyle::Solid;
 };
 
 struct MarkerPreset {
@@ -103,20 +122,93 @@ struct StrokePoint {
 // A complete stroke (one pen-down -> move -> pen-up gesture).
 struct Stroke {
     std::vector<StrokePoint> points;
-    QRectF boundsMm;                           // Bounding box in mm (for fast culling & erasing)
-    QColor color = QColor("#1F2937");          // Captured from active pen/marker color when drawn
-    qreal baseWidth = 0.65;                    // Captured from active pen/marker width (mm) when drawn
-    PenType penType = PenType::Stylus;         // Captured from active pen type (Highlighter for Marker)
-    qreal pressureSensitivity = 0.50;          // Captured from active sensitivity when drawn
+    QRectF boundsMm;                               // Bounding box in mm (for fast culling & erasing)
+    QColor color = QColor("#1F2937");              // Captured from active pen/marker color when drawn
+    qreal baseWidth = 0.65;                        // Captured from active pen/marker width (mm) when drawn
+    PenType penType = PenType::Stylus;             // Captured from active pen type (Highlighter for Marker)
+    qreal pressureSensitivity = 0.50;              // Captured from active sensitivity when drawn
     MarkerShape markerShape = MarkerShape::Chisel; // Tip cap shape for Marker/Highlighter strokes
+    LineStyle lineStyle = LineStyle::Solid;        // Solid, Dashed, or Dotted pen style
+
+    // Parametric shape metadata (for live & post-lasso rescale/rotate of Rectangles).
+    StrokeShapeKind shapeKind = StrokeShapeKind::Freehand;
+    QPointF shapeCenterMm;
+    qreal shapeHalfW = 0.0;
+    qreal shapeHalfH = 0.0;
+    qreal shapeAngleRad = 0.0;
 };
 
-// Lightweight Undo/Redo entry:
-//   - Drawing a stroke stores NO full-page copy (O(1) instant pen-up!).
-//   - Rare bulk edits (erase/move/delete) store a snapshot.
+// Reusable saved group of strokes (normalized around (0, 0) in mm).
+struct Sticker {
+    QString id;
+    std::vector<Stroke> strokes;
+    QRectF boundsMm; // Normalized bounding box centered at (0, 0)
+};
+
+// An image or rendered PDF page pasted onto the canvas (always drawn below ink/marker).
+struct CanvasImage {
+    QImage image;                            // Base raster (PNG/JPG or overview PDF render)
+    QPointF centerMm;
+    qreal halfW = 40.0;
+    qreal halfH = 30.0;
+    qreal angleRad = 0.0;
+
+    // Optional live PDF backing for razor-sharp zoom-adaptive re-rendering (via Qt6::Pdf).
+    std::shared_ptr<QPdfDocument> pdfDoc;
+    QString pdfSourcePath; // Source or .assets relative/absolute PDF path for persistence
+    int pdfPage = -1;
+
+    // High-resolution viewport tile cache (re-rendered lazily on zoom settle).
+    QImage hiResTile;
+    QRectF hiResLocalRectMm; // Sub-rect in page-local mm [-halfW..+halfW, -halfH..+halfH]
+    qreal hiResPpmDpr = 0.0;
+};
+
+// Directional scroll locks for Infinite Canvas (any combination of Top/Bottom/Left/Right).
+struct InfiniteLock {
+    bool blockTop = true;     // Default: blocked at top, infinite down/left/right
+    bool blockBottom = false;
+    bool blockLeft = false;
+    bool blockRight = false;
+
+    bool operator==(const InfiniteLock& o) const {
+        return blockTop == o.blockTop && blockBottom == o.blockBottom &&
+               blockLeft == o.blockLeft && blockRight == o.blockRight;
+    }
+    bool operator!=(const InfiniteLock& o) const { return !(*this == o); }
+};
+
+// Complete serializable note document (stored as one .noteapp JSON file on disk).
+struct NoteDocument {
+    QString title = "Untitled Note";
+    PaperMode paperMode = PaperMode::HalfInfinite;
+    PaperPattern paperPattern = PaperPattern::Grid;
+    qreal pageWidthMm = 210.0;
+    qreal pageHeightMm = 297.0;
+    InfiniteLock infiniteLock;
+    QColor paperBgColor = QColor("#FFFFFF");
+    QColor patternColor = QColor("#D0DCEB");
+    qreal zoom = 1.0;
+    QPointF panMm{0.0, -1e6};
+    QImage coverImage; // Optional custom notebook cover image
+    std::vector<Stroke> strokes;
+    std::vector<CanvasImage> images;
+};
+
+// Lightweight Undo/Redo entry covering strokes, images/PDFs, bulk edits, AND paper style changes.
 struct UndoEntry {
-    enum class Kind { AddStroke, Snapshot };
+    enum class Kind { AddStroke, Snapshot, PaperStyle, Images };
     Kind kind = Kind::Snapshot;
-    Stroke stroke;                // Used for redo of AddStroke
-    std::vector<Stroke> snapshot; // Used for Snapshot undo/redo
+    Stroke stroke;                     // Used for redo of AddStroke
+    std::vector<Stroke> snapshot;      // Used for Snapshot undo/redo
+    std::vector<CanvasImage> images;   // Used for Images undo/redo
+
+    // Used when kind == PaperStyle:
+    QColor bgColor = QColor("#FFFFFF");
+    QColor patternColor = QColor("#D0DCEB");
+    PaperMode paperMode = PaperMode::HalfInfinite;
+    PaperPattern paperPattern = PaperPattern::Grid;
+    qreal pageWidthMm = 210.0;
+    qreal pageHeightMm = 297.0;
+    InfiniteLock infiniteLock;
 };

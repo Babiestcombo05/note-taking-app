@@ -20,6 +20,7 @@ public:
 
 signals:
     void barEdgeChanged(BarEdge edge);
+    void exportNoteRequested();
     void closeRequested();
 
 private:

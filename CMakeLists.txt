@@ -13,7 +13,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_AUTOMOC ON)
 
 # Find Qt 6 modules
-find_package(Qt6 REQUIRED COMPONENTS Widgets)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Pdf)
 
 # Modular source layout
 add_executable(NoteApp
@@ -23,6 +23,14 @@ add_executable(NoteApp
     src/core/Types.h
     src/core/StrokeMath.h
     src/core/StrokeMath.cpp
+    src/core/ShapeRecognizer.h
+    src/core/ShapeRecognizer.cpp
+    src/core/StickerStore.h
+    src/core/StickerStore.cpp
+    src/core/NoteStorage.h
+    src/core/NoteStorage.cpp
+    src/core/NoteExporter.h
+    src/core/NoteExporter.cpp
     src/core/AppSettings.h
     src/core/AppSettings.cpp
 
@@ -39,6 +47,8 @@ add_executable(NoteApp
     src/ui/ToolDialogs.cpp
     src/ui/SettingsDrawer.h
     src/ui/SettingsDrawer.cpp
+    src/ui/LibraryView.h
+    src/ui/LibraryView.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
 )
@@ -46,7 +56,7 @@ add_executable(NoteApp
 # Allow clean includes like #include "core/Types.h" and #include "ui/MainWindow.h"
 target_include_directories(NoteApp PRIVATE src)
 
-target_link_libraries(NoteApp PRIVATE Qt6::Widgets)
+target_link_libraries(NoteApp PRIVATE Qt6::Widgets Qt6::Pdf)
 
 # Hide background console window on Windows
 set_target_properties(NoteApp PROPERTIES
