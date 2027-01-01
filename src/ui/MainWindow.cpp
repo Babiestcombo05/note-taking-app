@@ -1,10 +1,13 @@
 #include "ui/MainWindow.h"
 #include "canvas/Canvas.h"
+#include "core/AudioManager.h"
 #include "core/NoteExporter.h"
 #include "core/NoteStorage.h"
 #include "core/StickerStore.h"
 #include "ui/Icons.h"
+#include "ui/LeftToolSidebar.h"
 #include "ui/LibraryView.h"
+#include "ui/PageManagerDialog.h"
 #include "ui/SettingsDrawer.h"
 #include "ui/ToolDialogs.h"
 
@@ -38,6 +41,7 @@
 #include <QPushButton>
 #include <QRadioButton>
 #include <QShortcut>
+#include <QSlider>
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QUrl>
@@ -117,10 +121,34 @@ MainWindow::MainWindow(QWidget* parent)
     m_canvas->setGeometry(m_workspace->rect());
 
     buildFloatingPill();
+    buildAudioBar();
     buildSelectionBar();
     buildCornerButtons();
+    buildLeftToolRail();
     buildPenStrip();
     buildTrashOverlay();
+
+    // Floating left-side Advanced Tools Sidebar (Calculator, AI, Timer...) with smooth slide animation!
+    m_leftSidebar = new LeftToolSidebar(m_canvas, &m_settings, m_workspace);
+    m_leftSidebar->hide();
+    m_leftSidebarAnim = new QPropertyAnimation(m_leftSidebar, "pos", this);
+    m_leftSidebarAnim->setDuration(190);
+    m_leftSidebarAnim->setEasingCurve(QEasingCurve::OutCubic);
+    connect(m_leftSidebarAnim, &QPropertyAnimation::finished, this, [this]() {
+        if (!m_leftSidebarOpen) {
+            m_leftSidebar->hide();
+        }
+    });
+    connect(m_leftSidebar, &LeftToolSidebar::closeRequested, this, [this]() {
+        setLeftSidebarOpen(false);
+    });
+    connect(m_leftSidebar, &LeftToolSidebar::activeToolChanged, this, [this](LeftToolSidebar::Tool) {
+        refreshLeftRailIcons();
+    });
+    connect(m_leftSidebar, &LeftToolSidebar::insertImageRequested, this,
+            [this](const QImage& img, const QString& toastLabel) {
+                m_canvas->insertImage(img, toastLabel);
+            });
 
     // Floating right-side Settings drawer with smooth slide animation (ZERO Canvas resize!).
     m_settingsDrawer = new SettingsDrawer(m_canvas, &m_settings, m_workspace);
@@ -140,6 +168,7 @@ MainWindow::MainWindow(QWidget* parent)
         applyPillLayout();
     });
     connect(m_settingsDrawer, &SettingsDrawer::exportNoteRequested, this, &MainWindow::openExportDialog);
+    connect(m_settingsDrawer, &SettingsDrawer::managePagesRequested, this, &MainWindow::openPageManager);
     connect(m_settingsDrawer, &SettingsDrawer::closeRequested, this, [this]() {
         setDrawerOpen(false);
     });
@@ -163,6 +192,8 @@ MainWindow::MainWindow(QWidget* parent)
         m_undoBtn->setEnabled(canUndo);
         m_redoBtn->setEnabled(canRedo);
     });
+    connect(m_canvas, &Canvas::paperStyleChanged, this, &MainWindow::updatePagesButton);
+    connect(m_canvas, &Canvas::pageCountChanged, this, [this](int) { updatePagesButton(); });
     connect(m_canvas, &Canvas::documentModified, this, [this]() {
         m_noteDirty = true;
         if (!m_currentNotePath.isEmpty()) {
@@ -287,9 +318,17 @@ void MainWindow::buildFloatingPill() {
     m_laserBtn->setIcon(Icons::makeLaserToolIcon(m_canvas->laserColor()));
     m_laserBtn->setToolTip("Laser Pointer — glowing trail that fades out when you stop writing (tap again for color/delay)");
 
+    m_shapesBtn = new QPushButton(m_pillBar);
+    m_shapesBtn->setIcon(Icons::makeShapesToolIcon(m_canvas->penColor()));
+    m_shapesBtn->setToolTip("Geometric Shapes — insert squares, rectangles, circles, regular polygons, arrows & XY axes");
+
     m_stickerBtn = new QPushButton(m_pillBar);
     m_stickerBtn->setIcon(Icons::makeStickerToolIcon());
     m_stickerBtn->setToolTip("Stickers — insert saved stroke groups onto the page");
+
+    m_audioBtn = new QPushButton(m_pillBar);
+    m_audioBtn->setIcon(Icons::makeMicToolIcon(false));
+    m_audioBtn->setToolTip("Audio Recording & Synchronized Ink Replay");
 
     for (auto* b : {m_penBtn, m_markerBtn, m_eraserBtn, m_lassoBtn, m_laserBtn}) {
         b->setFixedSize(44, 44);
@@ -298,11 +337,13 @@ void MainWindow::buildFloatingPill() {
         b->setCursor(Qt::PointingHandCursor);
         b->setFocusPolicy(Qt::NoFocus);
     }
-    m_stickerBtn->setFixedSize(44, 44);
-    m_stickerBtn->setIconSize(QSize(30, 30));
-    m_stickerBtn->setCheckable(false);
-    m_stickerBtn->setCursor(Qt::PointingHandCursor);
-    m_stickerBtn->setFocusPolicy(Qt::NoFocus);
+    for (auto* b : {m_shapesBtn, m_stickerBtn, m_audioBtn}) {
+        b->setFixedSize(44, 44);
+        b->setIconSize(QSize(30, 30));
+        b->setCheckable(false);
+        b->setCursor(Qt::PointingHandCursor);
+        b->setFocusPolicy(Qt::NoFocus);
+    }
     m_penBtn->setChecked(true);
 
     auto* toolGroup = new QButtonGroup(this);
@@ -318,7 +359,9 @@ void MainWindow::buildFloatingPill() {
     m_pillLayout->addWidget(m_eraserBtn);
     m_pillLayout->addWidget(m_lassoBtn);
     m_pillLayout->addWidget(m_laserBtn);
+    m_pillLayout->addWidget(m_shapesBtn);
     m_pillLayout->addWidget(m_stickerBtn);
+    m_pillLayout->addWidget(m_audioBtn);
 
     // Tap once to switch tool; tap again while already active to open its settings popup!
     connect(m_penBtn, &QPushButton::clicked, this, [this]() {
@@ -352,7 +395,230 @@ void MainWindow::buildFloatingPill() {
             m_canvas->setToolMode(ToolMode::Laser);
         }
     });
+    connect(m_shapesBtn, &QPushButton::clicked, this, &MainWindow::openShapePicker);
     connect(m_stickerBtn, &QPushButton::clicked, this, &MainWindow::openStickerPicker);
+    connect(m_audioBtn, &QPushButton::clicked, this, &MainWindow::toggleAudioBar);
+}
+
+void MainWindow::buildAudioBar() {
+    m_audioManager = new AudioManager(this);
+
+    m_audioBar = new QFrame(m_workspace);
+    m_audioBar->setObjectName("audioBar");
+    m_audioBar->setStyleSheet(
+        "QFrame#audioBar {"
+        "  background-color: rgba(255, 255, 255, 245);"
+        "  border: 1px solid #CBD5E1;"
+        "  border-radius: 22px;"
+        "}"
+        "QLabel { color: #334155; font-size: 12px; font-weight: 600; background: transparent; }"
+        "QComboBox {"
+        "  background: #F1F5F9; color: #0F172A; border: 1px solid #CBD5E1;"
+        "  border-radius: 10px; padding: 3px 8px; font-size: 11.5px; font-weight: 600;"
+        "}"
+        "QSlider::groove:horizontal { height: 5px; background: #E2E8F0; border-radius: 2.5px; }"
+        "QSlider::sub-page:horizontal { background: #2563EB; border-radius: 2.5px; }"
+        "QSlider::handle:horizontal { width: 14px; height: 14px; margin: -5px 0; "
+        "  background: #2563EB; border: 2px solid #FFFFFF; border-radius: 7px; }");
+
+    auto* row = new QHBoxLayout(m_audioBar);
+    row->setContentsMargins(10, 6, 10, 6);
+    row->setSpacing(8);
+
+    m_audioRecBtn = new QPushButton("● Rec", m_audioBar);
+    m_audioRecBtn->setFixedHeight(30);
+    m_audioRecBtn->setCursor(Qt::PointingHandCursor);
+    m_audioRecBtn->setFocusPolicy(Qt::NoFocus);
+    m_audioRecBtn->setToolTip("Start / Stop synchronized audio recording");
+    connect(m_audioRecBtn, &QPushButton::clicked, this, &MainWindow::toggleAudioRecording);
+    row->addWidget(m_audioRecBtn);
+
+    m_audioPlayBtn = new QPushButton("▶ Play", m_audioBar);
+    m_audioPlayBtn->setFixedHeight(30);
+    m_audioPlayBtn->setCursor(Qt::PointingHandCursor);
+    m_audioPlayBtn->setFocusPolicy(Qt::NoFocus);
+    m_audioPlayBtn->setToolTip("Play selected recording with synchronized ink reveal");
+    m_audioPlayBtn->setStyleSheet(
+        "QPushButton { background: #2563EB; color: #FFFFFF; border: none; border-radius: 15px; "
+        "padding: 0px 13px; font-size: 12px; font-weight: 700; }"
+        "QPushButton:hover { background: #1D4ED8; }"
+        "QPushButton:disabled { background: #CBD5E1; color: #64748B; }");
+    connect(m_audioPlayBtn, &QPushButton::clicked, this, &MainWindow::toggleAudioPlayback);
+    row->addWidget(m_audioPlayBtn);
+
+    m_audioStopPlayBtn = new QPushButton("■", m_audioBar);
+    m_audioStopPlayBtn->setFixedSize(28, 28);
+    m_audioStopPlayBtn->setCursor(Qt::PointingHandCursor);
+    m_audioStopPlayBtn->setFocusPolicy(Qt::NoFocus);
+    m_audioStopPlayBtn->setToolTip("Stop replay and show all ink at full opacity");
+    m_audioStopPlayBtn->setStyleSheet(
+        "QPushButton { background: #F1F5F9; color: #334155; border: 1px solid #CBD5E1; "
+        "border-radius: 14px; font-size: 11px; font-weight: 700; padding: 0px; }"
+        "QPushButton:hover { background: #E2E8F0; color: #0F172A; }");
+    connect(m_audioStopPlayBtn, &QPushButton::clicked, this, &MainWindow::stopAudioPlayback);
+    m_audioStopPlayBtn->hide();
+    row->addWidget(m_audioStopPlayBtn);
+
+    m_audioSlider = new QSlider(Qt::Horizontal, m_audioBar);
+    m_audioSlider->setFixedWidth(150);
+    m_audioSlider->setRange(0, 1000);
+    m_audioSlider->setValue(0);
+    m_audioSlider->setFocusPolicy(Qt::NoFocus);
+    connect(m_audioSlider, &QSlider::sliderPressed, this, [this]() { m_audioSliderDragging = true; });
+    connect(m_audioSlider, &QSlider::sliderReleased, this, [this]() {
+        m_audioSliderDragging = false;
+        m_audioManager->seekMs(m_audioSlider->value());
+    });
+    connect(m_audioSlider, &QSlider::sliderMoved, this, [this](int val) {
+        m_audioManager->seekMs(val);
+    });
+    row->addWidget(m_audioSlider);
+
+    m_audioTimeLabel = new QLabel("00:00", m_audioBar);
+    m_audioTimeLabel->setMinimumWidth(78);
+    m_audioTimeLabel->setAlignment(Qt::AlignCenter);
+    row->addWidget(m_audioTimeLabel);
+
+    m_audioSpeedBtn = new QPushButton("1×", m_audioBar);
+    m_audioSpeedBtn->setFixedSize(40, 26);
+    m_audioSpeedBtn->setCursor(Qt::PointingHandCursor);
+    m_audioSpeedBtn->setFocusPolicy(Qt::NoFocus);
+    m_audioSpeedBtn->setToolTip("Playback speed");
+    m_audioSpeedBtn->setStyleSheet(
+        "QPushButton { background: #F1F5F9; color: #1E293B; border: 1px solid #CBD5E1; "
+        "border-radius: 13px; font-size: 11px; font-weight: 700; padding: 0px; }"
+        "QPushButton:hover { background: #E2E8F0; }");
+    connect(m_audioSpeedBtn, &QPushButton::clicked, this, [this]() {
+        static const QList<qreal> speeds = {1.0, 1.25, 1.5, 2.0, 0.75};
+        const qreal cur = m_audioManager->playbackRate();
+        int idx = 0;
+        for (int i = 0; i < speeds.size(); ++i) {
+            if (std::abs(speeds[i] - cur) < 0.05) {
+                idx = (i + 1) % speeds.size();
+                break;
+            }
+        }
+        const qreal next = speeds[idx];
+        m_audioManager->setPlaybackRate(next);
+        m_audioSpeedBtn->setText(QString("%1×").arg(next, 0, 'g', 3));
+    });
+    row->addWidget(m_audioSpeedBtn);
+
+    m_audioClipCombo = new QComboBox(m_audioBar);
+    m_audioClipCombo->setMaximumWidth(128);
+    m_audioClipCombo->setFocusPolicy(Qt::NoFocus);
+    connect(m_audioClipCombo, &QComboBox::activated, this, [this](int) {
+        if (m_audioManager->isPlaybackActive()) {
+            stopAudioPlayback();
+            toggleAudioPlayback();
+        }
+    });
+    row->addWidget(m_audioClipCombo);
+
+    m_audioPinBtn = new QPushButton("📌 Stick", m_audioBar);
+    m_audioPinBtn->setFixedHeight(28);
+    m_audioPinBtn->setCursor(Qt::PointingHandCursor);
+    m_audioPinBtn->setFocusPolicy(Qt::NoFocus);
+    m_audioPinBtn->setToolTip("Place a movable audio sticker next to your handwritten notes");
+    m_audioPinBtn->setStyleSheet(
+        "QPushButton { background: #EFF6FF; color: #1D4ED8; border: 1px solid #BFDBFE; "
+        "border-radius: 14px; padding: 0px 10px; font-size: 11px; font-weight: 700; }"
+        "QPushButton:hover { background: #DBEAFE; border-color: #60A5FA; }");
+    connect(m_audioPinBtn, &QPushButton::clicked, this, &MainWindow::pinSelectedAudioClip);
+    row->addWidget(m_audioPinBtn);
+
+    m_audioDelClipBtn = new QPushButton("🗑", m_audioBar);
+    m_audioDelClipBtn->setFixedSize(28, 28);
+    m_audioDelClipBtn->setCursor(Qt::PointingHandCursor);
+    m_audioDelClipBtn->setFocusPolicy(Qt::NoFocus);
+    m_audioDelClipBtn->setToolTip("Delete selected audio recording");
+    m_audioDelClipBtn->setStyleSheet(
+        "QPushButton { background: transparent; color: #64748B; border: none; border-radius: 14px; font-size: 13px; }"
+        "QPushButton:hover { background: #FEF2F2; color: #DC2626; }");
+    connect(m_audioDelClipBtn, &QPushButton::clicked, this, &MainWindow::deleteSelectedAudioClip);
+    row->addWidget(m_audioDelClipBtn);
+
+    auto* closeAudioBtn = new QPushButton("×", m_audioBar);
+    closeAudioBtn->setFixedSize(26, 26);
+    closeAudioBtn->setCursor(Qt::PointingHandCursor);
+    closeAudioBtn->setFocusPolicy(Qt::NoFocus);
+    closeAudioBtn->setToolTip("Hide Audio Bar");
+    closeAudioBtn->setStyleSheet(
+        "QPushButton { background: transparent; color: #64748B; border: none; "
+        "border-radius: 13px; font-size: 16px; font-weight: 600; padding: 0px; }"
+        "QPushButton:hover { background: #E2E8F0; color: #0F172A; }");
+    connect(closeAudioBtn, &QPushButton::clicked, this, [this]() {
+        if (m_audioManager->isPlaybackActive()) {
+            stopAudioPlayback();
+        }
+        m_audioBarVisible = false;
+        m_audioBar->hide();
+    });
+    row->addWidget(closeAudioBtn);
+
+    m_audioBar->hide();
+
+    auto fmtMs = [](qint64 ms) -> QString {
+        const qint64 secs = std::max<qint64>(0, ms / 1000);
+        return QString("%1:%2").arg(secs / 60, 2, 10, QChar('0')).arg(secs % 60, 2, 10, QChar('0'));
+    };
+
+    connect(m_audioManager, &AudioManager::recordingStateChanged, this, [this](bool rec) {
+        m_audioBtn->setIcon(Icons::makeMicToolIcon(rec));
+        if (rec) {
+            m_canvas->setAudioRecordingContext(
+                m_audioManager->activeRecordingId(),
+                [this]() { return m_audioManager->currentRecordingMs(); });
+        } else {
+            m_canvas->setAudioRecordingContext(QString(), nullptr);
+        }
+        refreshAudioBarUi();
+    });
+
+    connect(m_audioManager, &AudioManager::recordingElapsedChanged, this, [this, fmtMs](qint64 ms) {
+        if (m_audioManager->isRecording()) {
+            m_audioTimeLabel->setText(QString("● %1").arg(fmtMs(ms)));
+        }
+    });
+
+    connect(m_audioManager, &AudioManager::recordingCompleted, this, [this](const AudioClip& clip) {
+        m_canvas->addAudioClip(clip);
+        refreshAudioBarUi();
+        // Select the newly finished recording as the active clip so tapping Play replays it immediately!
+        if (m_audioClipCombo->count() > 0) {
+            m_audioClipCombo->setCurrentIndex(m_audioClipCombo->count() - 1);
+        }
+        m_canvas->showToastMessage(QString("Saved %1").arg(clip.title));
+        saveCurrentNote();
+    });
+
+    connect(m_audioManager, &AudioManager::recordingError, this, [this](const QString& msg) {
+        QMessageBox::warning(this, "Audio Recording", msg);
+        refreshAudioBarUi();
+    });
+
+    connect(m_audioManager, &AudioManager::playbackStateChanged, this,
+            [this](bool active, bool playing, const QString& clipId) {
+                if (!active) {
+                    m_canvas->setAudioReplayState(false, QString(), 0, false);
+                } else {
+                    m_canvas->setAudioReplayState(true, clipId, m_audioManager->currentPlaybackMs(), playing);
+                }
+                refreshAudioBarUi();
+            });
+
+    connect(m_audioManager, &AudioManager::playbackPositionChanged, this,
+            [this, fmtMs](const QString& clipId, qint64 posMs, qint64 durMs) {
+                m_canvas->setAudioReplayState(true, clipId, posMs, m_audioManager->isPlaying());
+                const qint64 safeDur = std::max<qint64>(1, durMs);
+                if (!m_audioSliderDragging) {
+                    m_audioSlider->setRange(0, static_cast<int>(safeDur));
+                    m_audioSlider->setValue(static_cast<int>(std::clamp<qint64>(posMs, 0, safeDur)));
+                }
+                m_audioTimeLabel->setText(QString("%1 / %2").arg(fmtMs(posMs), fmtMs(safeDur)));
+            });
+
+    connect(m_canvas, &Canvas::audioPinPlayRequested, this, &MainWindow::handleAudioPinPlayRequested);
 }
 
 void MainWindow::buildSelectionBar() {
@@ -374,6 +640,8 @@ void MainWindow::buildSelectionBar() {
         "  font-weight: 600;"
         "}"
         "QPushButton:hover { background: #EFF6FF; color: #1D4ED8; }"
+        "QPushButton#askAiSelBtn { background: #F5F3FF; color: #6D28D9; font-weight: 700; }"
+        "QPushButton#askAiSelBtn:hover { background: #EDE9FE; color: #5B21B6; }"
         "QPushButton#deleteSelBtn { color: #DC2626; }"
         "QPushButton#deleteSelBtn:hover { background: #FEF2F2; color: #B91C1C; }");
 
@@ -384,12 +652,17 @@ void MainWindow::buildSelectionBar() {
 
     m_selCopyBtn = new QPushButton("Copy", m_selectionBar);
     m_selDupBtn = new QPushButton("Duplicate", m_selectionBar);
+    m_selStyleBtn = new QPushButton("Color / Size", m_selectionBar);
+    m_selStyleBtn->setToolTip("Change color and/or thickness of all selected strokes");
     m_selStickerBtn = new QPushButton("+ Sticker", m_selectionBar);
+    m_selAskAiBtn = new QPushButton("✨ Ask AI", m_selectionBar);
+    m_selAskAiBtn->setObjectName("askAiSelBtn");
+    m_selAskAiBtn->setToolTip("Send this selected region (strokes, PDF, or image) to AI Helper");
     m_selPasteBtn = new QPushButton("Paste", m_selectionBar);
     m_selDelBtn = new QPushButton("Delete", m_selectionBar);
     m_selDelBtn->setObjectName("deleteSelBtn");
 
-    for (auto* b : {m_selCopyBtn, m_selDupBtn, m_selStickerBtn, m_selPasteBtn, m_selDelBtn}) {
+    for (auto* b : {m_selCopyBtn, m_selDupBtn, m_selStyleBtn, m_selStickerBtn, m_selAskAiBtn, m_selPasteBtn, m_selDelBtn}) {
         b->setCursor(Qt::PointingHandCursor);
         b->setFocusPolicy(Qt::NoFocus);
         row->addWidget(b);
@@ -398,15 +671,45 @@ void MainWindow::buildSelectionBar() {
 
     connect(m_selCopyBtn, &QPushButton::clicked, m_canvas, &Canvas::copySelection);
     connect(m_selDupBtn, &QPushButton::clicked, m_canvas, &Canvas::duplicateSelection);
+    connect(m_selStyleBtn, &QPushButton::clicked, this, &MainWindow::editSelectionStyle);
     connect(m_selStickerBtn, &QPushButton::clicked, this, &MainWindow::saveSelectionAsSticker);
+    connect(m_selAskAiBtn, &QPushButton::clicked, this, &MainWindow::askAiAboutSelection);
     connect(m_selPasteBtn, &QPushButton::clicked, m_canvas, &Canvas::pasteClipboard);
     connect(m_selDelBtn, &QPushButton::clicked, m_canvas, &Canvas::deleteSelection);
 
     m_selectionBar->hide();
 }
 
+void MainWindow::editSelectionStyle() {
+    if (!m_canvas || !m_canvas->hasStrokeSelection()) {
+        return;
+    }
+    const auto res = ToolDialogs::showSelectionStylePopup(
+        this, m_selStyleBtn,
+        m_canvas->selectionSampleColor(),
+        m_canvas->selectionSampleWidthMm());
+    if (res.accepted && (res.applyColor || res.applyWidth)) {
+        m_canvas->setSelectionStyle(res.color, res.widthMm, res.applyColor, res.applyWidth);
+    }
+}
+
+void MainWindow::askAiAboutSelection() {
+    if (!m_canvas || !m_leftSidebar) {
+        return;
+    }
+    const QImage crop = m_canvas->captureSelectionSnapshot(1400);
+    if (crop.isNull()) {
+        m_canvas->showToastMessage("Nothing selected to send to AI");
+        return;
+    }
+    m_leftSidebar->setActiveTool(LeftToolSidebar::Tool::AiAssistant);
+    setLeftSidebarOpen(true);
+    m_leftSidebar->setCustomAttachment(crop, "Lasso Selection");
+}
+
 void MainWindow::updateSelectionBar(bool showBar, const QRect& selectionScreenRect,
-                                    bool hasSelection, bool hasStrokeSelection, bool hasClipboard) {
+                                    bool hasSelection, bool hasStrokeSelection,
+                                    bool hasClipboard, bool canAskAi) {
     if (!m_selectionBar) {
         return;
     }
@@ -416,7 +719,9 @@ void MainWindow::updateSelectionBar(bool showBar, const QRect& selectionScreenRe
     }
     m_selCopyBtn->setVisible(hasSelection);
     m_selDupBtn->setVisible(hasSelection);
+    m_selStyleBtn->setVisible(hasStrokeSelection);
     m_selStickerBtn->setVisible(hasStrokeSelection);
+    m_selAskAiBtn->setVisible(canAskAi);
     m_selDelBtn->setVisible(hasSelection);
     m_selPasteBtn->setVisible(hasClipboard);
     m_selectionBar->adjustSize();
@@ -426,13 +731,14 @@ void MainWindow::updateSelectionBar(bool showBar, const QRect& selectionScreenRe
     const int cw = m_workspace->width();
     const int ch = m_workspace->height();
 
+    const bool hasBox = hasSelection || canAskAi;
     int x = selectionScreenRect.center().x() - bw / 2;
-    int y = hasSelection ? (selectionScreenRect.bottom() + 12)
-                         : (selectionScreenRect.top() - bh - 12);
-    if (hasSelection && y + bh > ch - 60) {
+    int y = hasBox ? (selectionScreenRect.bottom() + 12)
+                   : (selectionScreenRect.top() - bh - 12);
+    if (hasBox && y + bh > ch - 60) {
         // Place cleanly above the rotation handle if near the bottom edge.
         y = selectionScreenRect.top() - bh - 48;
-    } else if (!hasSelection && y < kEdgeMargin) {
+    } else if (!hasBox && y < kEdgeMargin) {
         y = selectionScreenRect.bottom() + 12;
     }
     x = std::clamp(x, kEdgeMargin, std::max(kEdgeMargin, cw - bw - kEdgeMargin));
@@ -515,6 +821,26 @@ void MainWindow::buildCornerButtons() {
     m_addBtn->setToolTip("Insert Image or PDF onto page");
     m_addBtn->setStyleSheet(cornerStyle);
     connect(m_addBtn, &QPushButton::clicked, this, &MainWindow::openInsertMenu);
+
+    // Sleek top-right Pages Manager pill (visible in A4 / Custom finite page mode!)
+    m_pagesBtn = new QPushButton("Pages (1)", m_workspace);
+    m_pagesBtn->setFixedHeight(36);
+    m_pagesBtn->setCursor(Qt::PointingHandCursor);
+    m_pagesBtn->setFocusPolicy(Qt::NoFocus);
+    m_pagesBtn->setToolTip("View, reorder, add, duplicate, or delete pages");
+    m_pagesBtn->setStyleSheet(
+        "QPushButton {"
+        "  background-color: rgba(31, 41, 55, 175);"
+        "  color: #FFFFFF;"
+        "  border: none;"
+        "  border-radius: 18px;"
+        "  padding: 0px 13px;"
+        "  font-size: 12px;"
+        "  font-weight: 700;"
+        "}"
+        "QPushButton:hover { background-color: rgba(31, 41, 55, 225); }");
+    connect(m_pagesBtn, &QPushButton::clicked, this, &MainWindow::openPageManager);
+    m_pagesBtn->hide();
 
     m_gearBtn = new QPushButton(m_workspace);
     m_gearBtn->setFixedSize(36, 36);
@@ -877,9 +1203,13 @@ void MainWindow::repositionOverlays() {
     const int cw = m_workspace->width();
     const int ch = m_workspace->height();
 
+    const int railOffset = m_leftRail ? (m_leftRail->sizeHint().width() + 10) : 0;
+    const int leftBarX = (m_leftSidebarOpen && m_leftSidebar)
+                             ? (kEdgeMargin + railOffset + m_leftSidebar->width() + 10)
+                             : (kEdgeMargin + railOffset);
     switch (m_currentEdge) {
     case BarEdge::Bottom: m_pillBar->move((cw - pw) / 2, ch - ph - kEdgeMargin); break;
-    case BarEdge::Left:   m_pillBar->move(kEdgeMargin, (ch - ph) / 2); break;
+    case BarEdge::Left:   m_pillBar->move(leftBarX, (ch - ph) / 2); break;
     case BarEdge::Right:  m_pillBar->move(cw - pw - kEdgeMargin, (ch - ph) / 2); break;
     case BarEdge::Top:
     default:              m_pillBar->move((cw - pw) / 2, kEdgeMargin); break;
@@ -887,8 +1217,38 @@ void MainWindow::repositionOverlays() {
     m_pillBar->raise();
 
     m_penStrip->adjustSize();
-    const int leftX = (m_currentEdge == BarEdge::Left) ? (kEdgeMargin + pw + 10) : kEdgeMargin;
-    m_penStrip->move(leftX, (ch - m_penStrip->height()) / 2);
+    const int leftRailX = kEdgeMargin;
+    if (m_leftRail) {
+        m_leftRail->adjustSize();
+        m_leftRail->move(leftRailX, kDrawerTopPx);
+        m_leftRail->raise();
+    }
+
+    const int leftSidebarOpenX = leftRailX + (m_leftRail ? m_leftRail->width() + 8 : 0);
+    if (m_leftSidebar) {
+        const int maxLeftH = std::max(260, ch - kDrawerTopPx - kDrawerBottomMargin - 46);
+        m_leftSidebar->setFixedHeight(maxLeftH);
+        const int targetX = m_leftSidebarOpen ? leftSidebarOpenX : (-m_leftSidebar->width() - 16);
+        if (m_leftSidebarAnim->state() != QAbstractAnimation::Running) {
+            m_leftSidebar->move(targetX, kDrawerTopPx);
+        }
+        m_leftSidebar->raise();
+    }
+
+    int leftX = kEdgeMargin;
+    if (m_currentEdge == BarEdge::Left) {
+        leftX = m_pillBar->x() + pw + 10;
+    } else if (m_leftSidebarOpen && m_leftSidebar) {
+        leftX = leftSidebarOpenX + m_leftSidebar->width() + 10;
+    }
+    int penStripY = (ch - m_penStrip->height()) / 2;
+    if (!m_leftSidebarOpen && m_currentEdge != BarEdge::Left &&
+        m_leftRail && leftX < m_leftRail->x() + m_leftRail->width() + 6) {
+        const int minY = m_leftRail->y() + m_leftRail->height() + 12;
+        const int maxY = std::max(minY, ch - m_centerBtn->height() - kEdgeMargin - m_penStrip->height() - 10);
+        penStripY = std::clamp(penStripY, minY, maxY);
+    }
+    m_penStrip->move(leftX, penStripY);
     m_penStrip->raise();
 
     m_backBtn->move(kEdgeMargin, kEdgeMargin);
@@ -925,8 +1285,30 @@ void MainWindow::repositionOverlays() {
     m_gearBtn->raise();
     m_addBtn->raise();
 
+    if (m_pagesBtn && m_pagesBtn->isVisible()) {
+        m_pagesBtn->adjustSize();
+        m_pagesBtn->setFixedHeight(36);
+        m_pagesBtn->move(m_addBtn->x() - m_pagesBtn->width() - 8, kEdgeMargin);
+        m_pagesBtn->raise();
+    }
+
     m_centerBtn->move(kEdgeMargin, ch - m_centerBtn->height() - kEdgeMargin);
     m_centerBtn->raise();
+
+    if (m_audioBar && m_audioBarVisible) {
+        m_audioBar->adjustSize();
+        const int aw = m_audioBar->width();
+        const int ah = m_audioBar->height();
+        int ax = (cw - aw) / 2;
+        int ay = (m_currentEdge == BarEdge::Top)
+                     ? (m_pillBar->y() + ph + 10)
+                     : ((m_currentEdge == BarEdge::Bottom) ? (m_pillBar->y() - ah - 10) : kEdgeMargin);
+        ax = std::clamp(ax, kEdgeMargin, std::max(kEdgeMargin, cw - aw - kEdgeMargin));
+        ay = std::clamp(ay, kEdgeMargin, std::max(kEdgeMargin, ch - ah - kEdgeMargin));
+        m_audioBar->move(ax, ay);
+        m_audioBar->show();
+        m_audioBar->raise();
+    }
 
     // Keep Settings drawer sized cleanly right below the top-right buttons.
     if (m_settingsDrawer) {
@@ -942,6 +1324,9 @@ void MainWindow::repositionOverlays() {
 }
 
 void MainWindow::setDrawerOpen(bool open) {
+    if (open && m_settingsDrawer) {
+        m_settingsDrawer->refreshCurrentPageUi();
+    }
     if (m_drawerOpen == open) {
         m_gearBtn->setChecked(open);
         return;
@@ -973,6 +1358,139 @@ void MainWindow::setDrawerOpen(bool open) {
         m_drawerAnim->setEndValue(closedPos);
     }
     m_drawerAnim->start();
+}
+
+void MainWindow::buildLeftToolRail() {
+    m_leftRail = new QFrame(m_workspace);
+    m_leftRail->setObjectName("leftToolRail");
+    m_leftRail->setStyleSheet(
+        "QFrame#leftToolRail {"
+        "  background-color: rgba(255, 255, 255, 238);"
+        "  border: 1px solid #CBD5E1;"
+        "  border-radius: 16px;"
+        "}");
+
+    auto* col = new QVBoxLayout(m_leftRail);
+    col->setSizeConstraint(QLayout::SetFixedSize);
+    col->setContentsMargins(4, 5, 4, 5);
+    col->setSpacing(4);
+
+    const QString railBtnStyle =
+        "QPushButton {"
+        "  background: transparent; border: none; border-radius: 11px; padding: 0px;"
+        "}"
+        "QPushButton:hover { background: #F1F5F9; }"
+        "QPushButton:checked { background: #2563EB; }";
+
+    m_leftRailToggleBtn = new QPushButton(m_leftRail);
+    m_leftRailToggleBtn->setCheckable(true);
+    m_leftRailToggleBtn->setFixedSize(34, 34);
+    m_leftRailToggleBtn->setIconSize(QSize(20, 20));
+    m_leftRailToggleBtn->setCursor(Qt::PointingHandCursor);
+    m_leftRailToggleBtn->setFocusPolicy(Qt::NoFocus);
+    m_leftRailToggleBtn->setToolTip("Toggle Advanced Tools Sidebar");
+    m_leftRailToggleBtn->setStyleSheet(railBtnStyle);
+    connect(m_leftRailToggleBtn, &QPushButton::clicked, this, [this]() {
+        setLeftSidebarOpen(!m_leftSidebarOpen);
+    });
+    col->addWidget(m_leftRailToggleBtn);
+
+    auto* sep = new QFrame(m_leftRail);
+    sep->setFixedSize(22, 1);
+    sep->setStyleSheet("background: #E2E8F0; border: none;");
+    col->addWidget(sep, 0, Qt::AlignHCenter);
+
+    const QString tips[3] = {
+        "Scientific Calculator",
+        "AI Study Assistant",
+        "Study Timer (Pomodoro & Stopwatch)"
+    };
+    for (int i = 0; i < 3; ++i) {
+        auto* btn = new QPushButton(m_leftRail);
+        btn->setCheckable(true);
+        btn->setFixedSize(34, 34);
+        btn->setIconSize(QSize(20, 20));
+        btn->setCursor(Qt::PointingHandCursor);
+        btn->setFocusPolicy(Qt::NoFocus);
+        btn->setToolTip(tips[i]);
+        btn->setStyleSheet(railBtnStyle);
+        connect(btn, &QPushButton::clicked, this, [this, i]() {
+            const auto target = static_cast<LeftToolSidebar::Tool>(i);
+            if (m_leftSidebarOpen && m_leftSidebar && m_leftSidebar->activeTool() == target) {
+                setLeftSidebarOpen(false);
+            } else {
+                if (m_leftSidebar) m_leftSidebar->setActiveTool(target);
+                setLeftSidebarOpen(true);
+            }
+        });
+        m_leftRailToolBtns[i] = btn;
+        col->addWidget(btn);
+    }
+
+    refreshLeftRailIcons();
+}
+
+void MainWindow::refreshLeftRailIcons() {
+    if (!m_leftRailToggleBtn) return;
+    m_leftRailToggleBtn->setChecked(m_leftSidebarOpen);
+    m_leftRailToggleBtn->setIcon(Icons::makeSidebarToggleIcon(m_leftSidebarOpen));
+
+    const int activeIdx = (m_leftSidebarOpen && m_leftSidebar)
+                              ? static_cast<int>(m_leftSidebar->activeTool())
+                              : -1;
+    if (m_leftRailToolBtns[0]) {
+        const bool on = (activeIdx == 0);
+        m_leftRailToolBtns[0]->setChecked(on);
+        m_leftRailToolBtns[0]->setIcon(Icons::makeCalculatorIcon(on));
+    }
+    if (m_leftRailToolBtns[1]) {
+        const bool on = (activeIdx == 1);
+        m_leftRailToolBtns[1]->setChecked(on);
+        m_leftRailToolBtns[1]->setIcon(Icons::makeAiSparkleIcon(on));
+    }
+    if (m_leftRailToolBtns[2]) {
+        const bool on = (activeIdx == 2);
+        m_leftRailToolBtns[2]->setChecked(on);
+        m_leftRailToolBtns[2]->setIcon(Icons::makeTimerIcon(on));
+    }
+}
+
+void MainWindow::setLeftSidebarOpen(bool open) {
+    if (!m_leftSidebar || !m_leftSidebarAnim) {
+        return;
+    }
+    if (m_leftSidebarOpen == open) {
+        refreshLeftRailIcons();
+        return;
+    }
+    m_leftSidebarOpen = open;
+    refreshLeftRailIcons();
+
+    const int ch = m_workspace->height();
+    const int maxLeftH = std::max(260, ch - kDrawerTopPx - kDrawerBottomMargin - 46);
+    m_leftSidebar->setFixedHeight(maxLeftH);
+
+    const int openX = kEdgeMargin + (m_leftRail ? m_leftRail->width() + 8 : 0);
+    const QPoint openPos(openX, kDrawerTopPx);
+    const QPoint closedPos(-m_leftSidebar->width() - 16, kDrawerTopPx);
+
+    m_leftSidebarAnim->stop();
+    if (open) {
+        if (!m_leftSidebar->isVisible()) {
+            m_leftSidebar->move(closedPos);
+            m_leftSidebar->show();
+        }
+        m_leftSidebar->raise();
+        m_leftSidebarAnim->setEasingCurve(QEasingCurve::OutCubic);
+        m_leftSidebarAnim->setStartValue(m_leftSidebar->pos());
+        m_leftSidebarAnim->setEndValue(openPos);
+    } else {
+        m_leftSidebarAnim->setEasingCurve(QEasingCurve::InCubic);
+        m_leftSidebarAnim->setStartValue(m_leftSidebar->pos());
+        m_leftSidebarAnim->setEndValue(closedPos);
+    }
+    m_leftSidebarAnim->start();
+    repositionOverlays();
 }
 
 void MainWindow::setFullScreenMode(bool full) {
@@ -1126,6 +1644,14 @@ void MainWindow::openMarkerPopup() {
             }
         }
         refreshBadgeIcons();
+    }
+}
+
+void MainWindow::openShapePicker() {
+    const auto res = ToolDialogs::showShapePicker(
+        this, m_shapesBtn, m_currentEdge, m_canvas->penColor());
+    if (res.accepted) {
+        m_canvas->insertGeometricShape(res.kind, res.customSides);
     }
 }
 
@@ -1320,6 +1846,10 @@ void MainWindow::openEraserPopup() {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
+    if (m_audioManager) {
+        if (m_audioManager->isRecording()) m_audioManager->stopRecording();
+        if (m_audioManager->isPlaybackActive()) m_audioManager->stopPlayback();
+    }
     m_autoSaveTimer.stop();
     if (!m_currentNotePath.isEmpty()) {
         saveCurrentNote();
@@ -1360,6 +1890,13 @@ void MainWindow::openNoteFile(const QString& filePath) {
     m_noteDirty = false;
 
     m_canvas->loadDocument(doc);
+    if (m_audioManager) {
+        if (m_audioManager->isRecording()) m_audioManager->stopRecording();
+        if (m_audioManager->isPlaybackActive()) m_audioManager->stopPlayback();
+    }
+    m_audioBarVisible = false;
+    if (m_audioBar) m_audioBar->hide();
+    refreshAudioBarUi();
     setDrawerOpen(false);
     m_stack->setCurrentWidget(m_workspace);
     updateNoteTitleDisplay();
@@ -1761,12 +2298,24 @@ void MainWindow::saveCurrentNote() {
 }
 
 void MainWindow::returnToLibrary() {
+    if (m_audioManager) {
+        if (m_audioManager->isRecording()) m_audioManager->stopRecording();
+        if (m_audioManager->isPlaybackActive()) m_audioManager->stopPlayback();
+    }
+    m_audioBarVisible = false;
+    if (m_audioBar) m_audioBar->hide();
     m_autoSaveTimer.stop();
     if (!m_currentNotePath.isEmpty()) {
         saveCurrentNote();
     }
     if (m_drawerOpen) {
         setDrawerOpen(false);
+    }
+    if (m_leftSidebarOpen) {
+        setLeftSidebarOpen(false);
+    }
+    if (m_leftSidebar) {
+        m_leftSidebar->clearCustomAttachment();
     }
     m_canvas->clearDocument();
     m_currentNotePath.clear();
@@ -1894,5 +2443,236 @@ void MainWindow::openExportDialog() {
     m_canvas->showToastMessage(QString("Exported %1").arg(ext.toUpper()));
     if (openAfterCb->isChecked()) {
         QDesktopServices::openUrl(QUrl::fromLocalFile(outPath));
+    }
+}
+
+void MainWindow::openPageManager() {
+    if (!m_canvas || !m_canvas->isFinitePageMode()) {
+        return;
+    }
+    if (m_drawerOpen) {
+        setDrawerOpen(false);
+    }
+    PageManagerDialog dlg(m_canvas, this);
+    dlg.exec();
+    updatePagesButton();
+}
+
+void MainWindow::updatePagesButton() {
+    if (!m_pagesBtn || !m_canvas) {
+        return;
+    }
+    const bool finite = m_canvas->isFinitePageMode();
+    m_pagesBtn->setVisible(finite);
+    if (finite) {
+        m_pagesBtn->setText(QString("Pages (%1)").arg(m_canvas->pageCount()));
+        repositionOverlays();
+    }
+}
+
+void MainWindow::toggleAudioBar() {
+    m_audioBarVisible = !m_audioBarVisible;
+    if (!m_audioBarVisible) {
+        if (m_audioManager && m_audioManager->isPlaybackActive()) {
+            stopAudioPlayback();
+        }
+        m_audioBar->hide();
+        return;
+    }
+    refreshAudioBarUi();
+    // Default dropdown to the latest recording so pressing Play immediately replays the last one!
+    if (m_audioClipCombo->count() > 0 && !m_audioManager->isPlaybackActive()) {
+        m_audioClipCombo->setCurrentIndex(m_audioClipCombo->count() - 1);
+    }
+    m_audioBar->show();
+    repositionOverlays();
+}
+
+void MainWindow::toggleAudioRecording() {
+    if (!m_audioManager) return;
+    if (m_audioManager->isRecording()) {
+        m_audioManager->stopRecording();
+        return;
+    }
+    const QString assetsDir = m_currentNotePath.isEmpty()
+                                  ? QDir(m_settings.storageRoot()).filePath(".assets")
+                                  : QDir(QFileInfo(m_currentNotePath).absolutePath()).filePath(".assets");
+    const int nextNum = static_cast<int>(m_canvas->audioClips().size()) + 1;
+    const QString title = QString("Recording %1").arg(nextNum);
+    QString err;
+    if (!m_audioManager->startRecording(assetsDir, title, &err)) {
+        QMessageBox::warning(this, "Audio Recording",
+                             err.isEmpty() ? "Could not start recording." : err);
+        return;
+    }
+    m_audioBarVisible = true;
+    m_canvas->showToastMessage("Recording started — write to sync ink!");
+    repositionOverlays();
+}
+
+void MainWindow::toggleAudioPlayback() {
+    if (!m_audioManager) return;
+    if (m_audioManager->isRecording()) {
+        m_audioManager->stopRecording();
+    }
+    if (m_audioManager->isPlaybackActive()) {
+        m_audioManager->togglePlayPause();
+        return;
+    }
+    const auto& clips = m_canvas->audioClips();
+    if (clips.empty()) {
+        m_canvas->showToastMessage("No recordings in this note yet");
+        return;
+    }
+    int idx = m_audioClipCombo->currentIndex();
+    if (idx < 0 || idx >= static_cast<int>(clips.size())) {
+        idx = static_cast<int>(clips.size()) - 1; // Always default to the last recording!
+    }
+    QString err;
+    if (!m_audioManager->playClip(clips[static_cast<size_t>(idx)], &err)) {
+        QMessageBox::warning(this, "Audio Playback",
+                             err.isEmpty() ? "Could not play the selected recording." : err);
+    }
+}
+
+void MainWindow::stopAudioPlayback() {
+    if (m_audioManager) {
+        m_audioManager->stopPlayback();
+    }
+    m_canvas->setAudioReplayState(false, QString(), 0, false);
+    refreshAudioBarUi();
+}
+
+void MainWindow::pinSelectedAudioClip() {
+    const auto& clips = m_canvas->audioClips();
+    if (clips.empty()) {
+        m_canvas->showToastMessage("Record audio first to create a sticker");
+        return;
+    }
+    int idx = m_audioClipCombo->currentIndex();
+    if (idx < 0 || idx >= static_cast<int>(clips.size())) {
+        idx = static_cast<int>(clips.size()) - 1;
+    }
+    m_canvas->addAudioPinForClip(clips[static_cast<size_t>(idx)]);
+    saveCurrentNote();
+}
+
+void MainWindow::handleAudioPinPlayRequested(const QString& clipId) {
+    if (!m_audioManager || clipId.isEmpty()) {
+        return;
+    }
+    if (m_audioManager->isRecording()) {
+        m_audioManager->stopRecording();
+    }
+    m_audioBarVisible = true;
+    m_audioBar->show();
+    repositionOverlays();
+
+    if (m_audioManager->isPlaybackActive() && m_audioManager->activePlaybackClipId() == clipId) {
+        m_audioManager->togglePlayPause();
+        return;
+    }
+
+    const auto& clips = m_canvas->audioClips();
+    for (int i = 0; i < static_cast<int>(clips.size()); ++i) {
+        if (clips[static_cast<size_t>(i)].id == clipId) {
+            refreshAudioBarUi();
+            m_audioClipCombo->setCurrentIndex(i);
+            QString err;
+            if (!m_audioManager->playClip(clips[static_cast<size_t>(i)], &err)) {
+                QMessageBox::warning(this, "Audio Playback",
+                                     err.isEmpty() ? "Could not play this audio sticker." : err);
+            }
+            return;
+        }
+    }
+    m_canvas->showToastMessage("Audio file not found for this sticker");
+}
+
+void MainWindow::deleteSelectedAudioClip() {
+    const auto& clips = m_canvas->audioClips();
+    const int idx = m_audioClipCombo->currentIndex();
+    if (idx < 0 || idx >= static_cast<int>(clips.size())) {
+        return;
+    }
+    const AudioClip clip = clips[static_cast<size_t>(idx)];
+    const auto ans = QMessageBox::question(
+        this, "Delete Recording",
+        QString("Delete \"%1\"?\n\nYour handwritten strokes will stay on the page.").arg(clip.title),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    if (ans != QMessageBox::Yes) {
+        return;
+    }
+    if (m_audioManager->activePlaybackClipId() == clip.id) {
+        stopAudioPlayback();
+    }
+    m_canvas->removeAudioClip(clip.id);
+    NoteStorage::deleteNoteFile(clip.filePath);
+    refreshAudioBarUi();
+    saveCurrentNote();
+}
+
+void MainWindow::refreshAudioBarUi() {
+    if (!m_audioBar || !m_audioManager) return;
+
+    const auto& clips = m_canvas->audioClips();
+    const QString prevSelectedId = m_audioClipCombo->currentData().toString();
+
+    m_audioClipCombo->blockSignals(true);
+    m_audioClipCombo->clear();
+    int restoreIdx = -1;
+    for (int i = 0; i < static_cast<int>(clips.size()); ++i) {
+        const AudioClip& c = clips[static_cast<size_t>(i)];
+        m_audioClipCombo->addItem(c.title, c.id);
+        if (c.id == prevSelectedId) {
+            restoreIdx = i;
+        }
+    }
+    if (!clips.empty()) {
+        m_audioClipCombo->setCurrentIndex(restoreIdx >= 0 ? restoreIdx : static_cast<int>(clips.size()) - 1);
+    }
+    m_audioClipCombo->blockSignals(false);
+
+    const bool hasClips = !clips.empty();
+    const bool recording = m_audioManager->isRecording();
+    const bool playActive = m_audioManager->isPlaybackActive();
+    const bool playing = m_audioManager->isPlaying();
+
+    if (recording) {
+        m_audioRecBtn->setText("■ Stop");
+        m_audioRecBtn->setStyleSheet(
+            "QPushButton { background: #DC2626; color: #FFFFFF; border: none; border-radius: 15px; "
+            "padding: 0px 13px; font-size: 12px; font-weight: 700; }"
+            "QPushButton:hover { background: #B91C1C; }");
+    } else {
+        m_audioRecBtn->setText("● Rec");
+        m_audioRecBtn->setStyleSheet(
+            "QPushButton { background: #FEF2F2; color: #DC2626; border: 1px solid #FCA5A5; "
+            "border-radius: 15px; padding: 0px 13px; font-size: 12px; font-weight: 700; }"
+            "QPushButton:hover { background: #FEE2E2; border-color: #EF4444; }");
+    }
+
+    m_audioPlayBtn->setEnabled(hasClips && !recording);
+    m_audioPlayBtn->setText(playing ? "⏸ Pause" : "▶ Play");
+    m_audioStopPlayBtn->setVisible(playActive);
+    m_audioSlider->setVisible(playActive);
+    m_audioSpeedBtn->setVisible(hasClips && !recording);
+    m_audioClipCombo->setVisible(hasClips && !recording);
+    m_audioPinBtn->setVisible(hasClips && !recording);
+    m_audioDelClipBtn->setVisible(hasClips && !recording);
+
+    if (!recording && !playActive) {
+        if (hasClips) {
+            const int idx = std::clamp(m_audioClipCombo->currentIndex(), 0, static_cast<int>(clips.size()) - 1);
+            const qint64 secs = std::max<qint64>(0, clips[static_cast<size_t>(idx)].durationMs / 1000);
+            m_audioTimeLabel->setText(
+                QString("%1:%2").arg(secs / 60, 2, 10, QChar('0')).arg(secs % 60, 2, 10, QChar('0')));
+        } else {
+            m_audioTimeLabel->setText("Ready");
+        }
+    }
+
+    if (m_audioBarVisible) {
+        repositionOverlays();
     }
 }

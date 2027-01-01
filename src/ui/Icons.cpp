@@ -632,6 +632,58 @@ QIcon makeStickerToolIcon() {
     return QIcon(pm);
 }
 
+QIcon makeMicToolIcon(bool isRecording) {
+    constexpr int size = 32;
+    constexpr qreal dpr = 2.0;
+    QPixmap pm(static_cast<int>(size * dpr), static_cast<int>(size * dpr));
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    if (isRecording) {
+        // Subtle glowing red pulse halo behind mic while actively recording.
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(239, 68, 68, 42));
+        p.drawEllipse(QPointF(16.0, 12.5), 11.5, 11.5);
+    }
+
+    // Upright studio condenser mic capsule with 3D metallic shading.
+    const QRectF capsule(11.4, 4.0, 9.2, 14.2);
+    QLinearGradient capGrad(capsule.left(), capsule.top(), capsule.right(), capsule.top());
+    if (isRecording) {
+        capGrad.setColorAt(0.0, QColor("#DC2626"));
+        capGrad.setColorAt(0.38, QColor("#F87171"));
+        capGrad.setColorAt(0.75, QColor("#EF4444"));
+        capGrad.setColorAt(1.0, QColor("#991B1B"));
+    } else {
+        capGrad.setColorAt(0.0, QColor("#334155"));
+        capGrad.setColorAt(0.38, QColor("#94A3B8"));
+        capGrad.setColorAt(0.72, QColor("#475569"));
+        capGrad.setColorAt(1.0, QColor("#1E293B"));
+    }
+    p.setPen(QPen(isRecording ? QColor("#7F1D1D") : QColor("#0F172A"), 1.0));
+    p.setBrush(capGrad);
+    p.drawRoundedRect(capsule, 4.6, 4.6);
+
+    // Crisp horizontal microphone grille slots.
+    p.setPen(QPen(QColor(255, 255, 255, isRecording ? 185 : 155), 1.05, Qt::SolidLine, Qt::RoundCap));
+    for (qreal y : {7.4, 10.0, 12.6}) {
+        p.drawLine(QPointF(13.6, y), QPointF(18.4, y));
+    }
+
+    // U-shaped cradle arc + stand stem + base.
+    const QColor standCol = isRecording ? QColor("#DC2626") : QColor("#334155");
+    p.setPen(QPen(standCol, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setBrush(Qt::NoBrush);
+    p.drawArc(QRectF(8.6, 8.2, 14.8, 13.6), 180 * 16, 180 * 16);
+    p.drawLine(QPointF(16.0, 21.8), QPointF(16.0, 26.8));
+    p.drawLine(QPointF(11.8, 26.8), QPointF(20.2, 26.8));
+
+    return QIcon(pm);
+}
+
 QStringList folderSymbolIds() {
     return {
         "folder", "atom", "sigma", "code",
@@ -835,6 +887,157 @@ QIcon makeFolderSymbolPickerIcon(const QString& symbolId, const QColor& color, b
         p.setBrush(QColor("#F8FAFC"));
         p.drawRoundedRect(QRectF(1.5, 1.5, size - 3.0, size - 3.0), 8.0, 8.0);
         drawFolderSymbol(p, symbolId, QRectF(6.5, 6.5, size - 13.0, size - 13.0), QColor("#334155"));
+    }
+    return QIcon(pm);
+}
+
+QIcon makeShapesToolIcon(const QColor& accentColor) {
+    constexpr int size = 30;
+    constexpr qreal dpr = 2.0;
+    QPixmap pm(static_cast<int>(size * dpr), static_cast<int>(size * dpr));
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    const QColor accent = accentColor.isValid() ? accentColor : QColor("#2563EB");
+
+    // Back-left soft blue/accent circle
+    QColor circleFill = accent;
+    circleFill.setAlpha(46);
+    p.setPen(QPen(accent, 1.85));
+    p.setBrush(circleFill);
+    p.drawEllipse(QPointF(11.0, 11.2), 6.2, 6.2);
+
+    // Back-right crisp rounded square
+    p.setPen(QPen(QColor("#334155"), 1.8));
+    p.setBrush(QColor("#F8FAFC"));
+    p.drawRoundedRect(QRectF(14.0, 13.0, 11.2, 11.2), 2.2, 2.2);
+
+    // Front-bottom crisp equilateral triangle
+    QPolygonF tri;
+    tri << QPointF(11.8, 13.4) << QPointF(18.0, 24.4) << QPointF(5.6, 24.4);
+    p.setPen(QPen(QColor("#0F172A"), 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setBrush(QColor("#FFFFFF"));
+    p.drawPolygon(tri);
+
+    return QIcon(pm);
+}
+
+QIcon makeCalculatorIcon(bool active) {
+    constexpr int size = 22;
+    constexpr qreal dpr = 2.0;
+    QPixmap pm(static_cast<int>(size * dpr), static_cast<int>(size * dpr));
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    const QColor fg = active ? Qt::white : QColor("#1E293B");
+
+    p.setPen(QPen(fg, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setBrush(Qt::NoBrush);
+    p.drawRoundedRect(QRectF(4.0, 2.5, 14.0, 17.0), 2.8, 2.8);
+    // Display bar
+    p.setBrush(active ? QColor(255, 255, 255, 65) : QColor("#DBEAFE"));
+    p.drawRoundedRect(QRectF(6.5, 5.0, 9.0, 3.6), 1.0, 1.0);
+    // Keypad dots (3x3)
+    p.setPen(Qt::NoPen);
+    p.setBrush(fg);
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            const qreal cx = 7.4 + c * 3.6;
+            const qreal cy = 11.4 + r * 2.8;
+            p.drawEllipse(QPointF(cx, cy), 1.0, 1.0);
+        }
+    }
+    return QIcon(pm);
+}
+
+QIcon makeAiSparkleIcon(bool active) {
+    constexpr int size = 22;
+    constexpr qreal dpr = 2.0;
+    QPixmap pm(static_cast<int>(size * dpr), static_cast<int>(size * dpr));
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    auto drawStar = [&](const QPointF& c, qreal r) {
+        QPainterPath path;
+        path.moveTo(c.x(), c.y() - r);
+        path.quadTo(c.x(), c.y(), c.x() + r, c.y());
+        path.quadTo(c.x(), c.y(), c.x(), c.y() + r);
+        path.quadTo(c.x(), c.y(), c.x() - r, c.y());
+        path.quadTo(c.x(), c.y(), c.x(), c.y() - r);
+        path.closeSubpath();
+        p.drawPath(path);
+    };
+
+    p.setPen(Qt::NoPen);
+    if (active) {
+        p.setBrush(Qt::white);
+    } else {
+        QLinearGradient grad(3.0, 3.0, 19.0, 19.0);
+        grad.setColorAt(0.0, QColor("#2563EB"));
+        grad.setColorAt(1.0, QColor("#7C3AED"));
+        p.setBrush(grad);
+    }
+    drawStar(QPointF(9.5, 11.5), 7.2);
+    drawStar(QPointF(16.6, 5.8), 3.3);
+    drawStar(QPointF(16.8, 16.5), 2.3);
+    return QIcon(pm);
+}
+
+QIcon makeTimerIcon(bool active) {
+    constexpr int size = 22;
+    constexpr qreal dpr = 2.0;
+    QPixmap pm(static_cast<int>(size * dpr), static_cast<int>(size * dpr));
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    const QColor fg = active ? Qt::white : QColor("#1E293B");
+
+    p.setPen(QPen(fg, 1.65, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setBrush(Qt::NoBrush);
+    // Top crown button
+    p.drawLine(QPointF(8.5, 3.2), QPointF(13.5, 3.2));
+    p.drawLine(QPointF(11.0, 3.2), QPointF(11.0, 5.4));
+    // Stopwatch body
+    p.drawEllipse(QPointF(11.0, 12.2), 6.8, 6.8);
+    // Hands
+    p.drawLine(QPointF(11.0, 12.2), QPointF(11.0, 8.6));
+    p.drawLine(QPointF(11.0, 12.2), QPointF(14.0, 13.6));
+    return QIcon(pm);
+}
+
+QIcon makeSidebarToggleIcon(bool open) {
+    constexpr int size = 22;
+    constexpr qreal dpr = 2.0;
+    QPixmap pm(static_cast<int>(size * dpr), static_cast<int>(size * dpr));
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    const QColor fg = open ? Qt::white : QColor("#334155");
+
+    p.setPen(QPen(fg, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setBrush(Qt::NoBrush);
+    p.drawRoundedRect(QRectF(3.2, 4.2, 15.6, 13.6), 2.8, 2.8);
+    p.drawLine(QPointF(8.8, 4.4), QPointF(8.8, 17.6));
+    if (open) {
+        // Left-pointing collapse chevron inside right pane
+        p.drawLine(QPointF(14.8, 8.8), QPointF(12.2, 11.0));
+        p.drawLine(QPointF(12.2, 11.0), QPointF(14.8, 13.2));
+    } else {
+        // Right-pointing expand chevron
+        p.drawLine(QPointF(12.2, 8.8), QPointF(14.8, 11.0));
+        p.drawLine(QPointF(14.8, 11.0), QPointF(12.2, 13.2));
     }
     return QIcon(pm);
 }

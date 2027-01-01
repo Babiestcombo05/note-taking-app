@@ -13,7 +13,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_AUTOMOC ON)
 
 # Find Qt 6 modules
-find_package(Qt6 REQUIRED COMPONENTS Widgets Pdf)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Pdf Multimedia Network)
 
 # Modular source layout
 add_executable(NoteApp
@@ -31,6 +31,10 @@ add_executable(NoteApp
     src/core/NoteStorage.cpp
     src/core/NoteExporter.h
     src/core/NoteExporter.cpp
+    src/core/AudioManager.h
+    src/core/AudioManager.cpp
+    src/core/LatexMathRenderer.h
+    src/core/LatexMathRenderer.cpp
     src/core/PdfRenderUtil.h
     src/core/AppSettings.h
     src/core/AppSettings.cpp
@@ -48,6 +52,10 @@ add_executable(NoteApp
     src/ui/ToolDialogs.cpp
     src/ui/SettingsDrawer.h
     src/ui/SettingsDrawer.cpp
+    src/ui/LeftToolSidebar.h
+    src/ui/LeftToolSidebar.cpp
+    src/ui/PageManagerDialog.h
+    src/ui/PageManagerDialog.cpp
     src/ui/LibraryView.h
     src/ui/LibraryView.cpp
     src/ui/MainWindow.h
@@ -61,7 +69,7 @@ endif()
 # Allow clean includes like #include "core/Types.h" and #include "ui/MainWindow.h"
 target_include_directories(NoteApp PRIVATE src)
 
-target_link_libraries(NoteApp PRIVATE Qt6::Widgets Qt6::Pdf)
+target_link_libraries(NoteApp PRIVATE Qt6::Widgets Qt6::Pdf Qt6::Multimedia Qt6::Network)
 if(WIN32)
     target_link_libraries(NoteApp PRIVATE shell32)
 endif()

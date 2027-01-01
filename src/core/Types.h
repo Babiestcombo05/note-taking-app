@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QColor>
+#include <QDateTime>
 #include <QImage>
 #include <QPointF>
 #include <QRectF>
@@ -56,6 +57,25 @@ enum class StrokeShapeKind {
     Line = 1,
     Rectangle = 2,
     Ellipse = 3 // Covers both Circle (halfW == halfH) and Ellipse
+};
+
+enum class GeometricShapeKind {
+    Square,
+    Rectangle,
+    Circle,
+    Ellipse,
+    Triangle,
+    RightTriangle,
+    Diamond,
+    Pentagon,
+    Hexagon,
+    Octagon,
+    Star,
+    Line,
+    Arrow,
+    DoubleArrow,
+    Axes2D,
+    RegularNGon
 };
 
 enum class MarkerShape {
@@ -115,8 +135,9 @@ struct MarkerPreset {
 //   - HalfInfinite allows y >= 0, any x in (-inf, +inf).
 //   - Infinite has NO bounds at all.
 struct StrokePoint {
-    QPointF pos;    // mm relative to world origin
-    qreal pressure; // 0.0 (light) .. 1.0 (hard)
+    QPointF pos;            // mm relative to world origin
+    qreal pressure = 0.5;   // 0.0 (light) .. 1.0 (hard)
+    qint64 audioTimeMs = -1; // ms offset inside Stroke::audioRecordingId (-1 if not recorded)
 };
 
 // A complete stroke (one pen-down -> move -> pen-up gesture).
@@ -136,6 +157,29 @@ struct Stroke {
     qreal shapeHalfW = 0.0;
     qreal shapeHalfH = 0.0;
     qreal shapeAngleRad = 0.0;
+
+    // Optional synchronized audio recording link
+    QString audioRecordingId;
+    qint64 audioStartMs = -1;
+    qint64 audioEndMs = -1;
+};
+
+// An audio clip recorded inside a note (stored in .assets/ for portable sync).
+struct AudioClip {
+    QString id;
+    QString title;
+    QString filePath;     // Absolute or .assets-relative path
+    qint64 durationMs = 0;
+    QDateTime createdAt;
+};
+
+// A movable, clickable Audio Sticker pinned onto the canvas next to handwritten notes.
+struct AudioPin {
+    QString id;           // Unique sticker pin ID
+    QString clipId;       // Links to AudioClip::id
+    QString label;        // Display label (e.g. "Recording 1")
+    qint64 durationMs = 0;
+    QPointF posMm;        // Center position in world mm
 };
 
 // Reusable saved group of strokes (normalized around (0, 0) in mm).
@@ -178,6 +222,28 @@ struct InfiniteLock {
     bool operator!=(const InfiniteLock& o) const { return !(*this == o); }
 };
 
+// Vertical spacing (mm) between stacked pages in finite A4 / Custom multi-page mode.
+constexpr qreal kPageGapMm = 14.0;
+
+// Optional per-page layout override for multi-page (A4 / Custom) documents.
+// When has* is false, that property seamlessly inherits the document default.
+struct PageStyleOverride {
+    bool hasPattern = false;
+    PaperPattern pattern = PaperPattern::Grid;
+    bool hasBgColor = false;
+    QColor bgColor = QColor("#FFFFFF");
+    bool hasPatternColor = false;
+    QColor patternColor = QColor("#D0DCEB");
+
+    bool isDefault() const { return !hasPattern && !hasBgColor && !hasPatternColor; }
+    bool operator==(const PageStyleOverride& o) const {
+        return hasPattern == o.hasPattern && (!hasPattern || pattern == o.pattern) &&
+               hasBgColor == o.hasBgColor && (!hasBgColor || bgColor == o.bgColor) &&
+               hasPatternColor == o.hasPatternColor && (!hasPatternColor || patternColor == o.patternColor);
+    }
+    bool operator!=(const PageStyleOverride& o) const { return !(*this == o); }
+};
+
 // Complete serializable note document (stored as one .noteapp JSON file on disk).
 struct NoteDocument {
     QString title = "Untitled Note";
@@ -185,6 +251,8 @@ struct NoteDocument {
     PaperPattern paperPattern = PaperPattern::Grid;
     qreal pageWidthMm = 210.0;
     qreal pageHeightMm = 297.0;
+    int pageCount = 1; // Number of stacked pages in A4 / Custom mode
+    std::vector<PageStyleOverride> pageStyles; // Optional per-page overrides (indexed by page)
     InfiniteLock infiniteLock;
     QColor paperBgColor = QColor("#FFFFFF");
     QColor patternColor = QColor("#D0DCEB");
@@ -193,22 +261,26 @@ struct NoteDocument {
     QImage coverImage; // Optional custom notebook cover image
     std::vector<Stroke> strokes;
     std::vector<CanvasImage> images;
+    std::vector<AudioClip> audioClips;
+    std::vector<AudioPin> audioPins;
 };
 
-// Lightweight Undo/Redo entry covering strokes, images/PDFs, bulk edits, AND paper style changes.
+// Lightweight Undo/Redo entry covering strokes, images/PDFs, page edits, bulk edits, AND paper style changes.
 struct UndoEntry {
-    enum class Kind { AddStroke, Snapshot, PaperStyle, Images };
+    enum class Kind { AddStroke, Snapshot, PaperStyle, Images, PageEdit };
     Kind kind = Kind::Snapshot;
     Stroke stroke;                     // Used for redo of AddStroke
-    std::vector<Stroke> snapshot;      // Used for Snapshot undo/redo
-    std::vector<CanvasImage> images;   // Used for Images undo/redo
+    std::vector<Stroke> snapshot;      // Used for Snapshot / PageEdit undo/redo
+    std::vector<CanvasImage> images;   // Used for Images / PageEdit undo/redo
 
-    // Used when kind == PaperStyle:
+    // Used when kind == PaperStyle or PageEdit:
     QColor bgColor = QColor("#FFFFFF");
     QColor patternColor = QColor("#D0DCEB");
     PaperMode paperMode = PaperMode::HalfInfinite;
     PaperPattern paperPattern = PaperPattern::Grid;
     qreal pageWidthMm = 210.0;
     qreal pageHeightMm = 297.0;
+    int pageCount = 1;
+    std::vector<PageStyleOverride> pageStyles;
     InfiniteLock infiniteLock;
 };

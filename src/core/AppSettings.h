@@ -89,6 +89,12 @@ public:
     void setStylusCode(int slot, int code);
     void setStylusAction(int slot, PenButtonAction action);
 
+    // AI Assistant configuration (optional user API key + model)
+    QString aiApiKey() const;
+    void setAiApiKey(const QString& key);
+    QString aiModel() const;
+    void setAiModel(const QString& model);
+
 private:
     mutable QSettings m_settings;
 };

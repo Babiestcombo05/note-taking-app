@@ -25,7 +25,9 @@ constexpr qreal kRadToDeg = 180.0 / 3.14159265358979323846;
 
 QRectF computeExportRegionMm(const NoteDocument& doc) {
     if (doc.paperMode == PaperMode::A4 || doc.paperMode == PaperMode::Custom) {
-        return QRectF(0.0, 0.0, doc.pageWidthMm, doc.pageHeightMm);
+        const int pages = std::max(1, doc.pageCount);
+        const qreal totalH = pages * doc.pageHeightMm + (pages - 1) * kPageGapMm;
+        return QRectF(0.0, 0.0, doc.pageWidthMm, totalH);
     }
 
     QRectF bounds;
@@ -84,16 +86,62 @@ QImage renderSharpImageForExport(const CanvasImage& ci, qreal ppm) {
 }
 
 void paintSlice(QPainter& p, const NoteDocument& doc, const QRectF& sliceMm,
-                qreal ppm, bool includePaper, bool transparentBg) {
+                qreal ppm, bool includePaper, bool transparentBg, int finitePageIndex = -1) {
     const QPointF origin = -sliceMm.topLeft() * ppm;
     const QRectF targetPx(0.0, 0.0, sliceMm.width() * ppm, sliceMm.height() * ppm);
 
+    auto resolvedBg = [&](int idx) -> QColor {
+        if (idx >= 0 && static_cast<size_t>(idx) < doc.pageStyles.size() &&
+            doc.pageStyles[static_cast<size_t>(idx)].hasBgColor) {
+            return doc.pageStyles[static_cast<size_t>(idx)].bgColor;
+        }
+        return doc.paperBgColor;
+    };
+    auto resolvedPat = [&](int idx) -> PaperPattern {
+        if (idx >= 0 && static_cast<size_t>(idx) < doc.pageStyles.size() &&
+            doc.pageStyles[static_cast<size_t>(idx)].hasPattern) {
+            return doc.pageStyles[static_cast<size_t>(idx)].pattern;
+        }
+        return doc.paperPattern;
+    };
+    auto resolvedPatCol = [&](int idx) -> QColor {
+        if (idx >= 0 && static_cast<size_t>(idx) < doc.pageStyles.size() &&
+            doc.pageStyles[static_cast<size_t>(idx)].hasPatternColor) {
+            return doc.pageStyles[static_cast<size_t>(idx)].patternColor;
+        }
+        return doc.patternColor;
+    };
+
     if (includePaper) {
-        p.fillRect(targetPx, doc.paperBgColor);
-        const bool drawMargin = (doc.paperMode == PaperMode::A4 || doc.paperMode == PaperMode::Custom);
-        CanvasRenderer::drawPattern(p, doc.paperMode, doc.paperPattern, origin, ppm,
-                                    sliceMm, doc.pageWidthMm, doc.pageHeightMm,
-                                    drawMargin, doc.patternColor);
+        const bool isFinite = (doc.paperMode == PaperMode::A4 || doc.paperMode == PaperMode::Custom);
+        if (isFinite && finitePageIndex >= 0) {
+            p.fillRect(targetPx, resolvedBg(finitePageIndex));
+            const QRectF localRegion(0.0, 0.0, sliceMm.width(), sliceMm.height());
+            CanvasRenderer::drawPattern(p, doc.paperMode, resolvedPat(finitePageIndex), QPointF(0.0, 0.0), ppm,
+                                        localRegion, doc.pageWidthMm, doc.pageHeightMm,
+                                        true, resolvedPatCol(finitePageIndex));
+        } else if (isFinite) {
+            // Multi-page raster export: render each individual page sheet with its own style!
+            p.fillRect(targetPx, QColor("#E8EAED"));
+            const int numPages = std::max(1, doc.pageCount);
+            const qreal strideMm = doc.pageHeightMm + kPageGapMm;
+            for (int i = 0; i < numPages; ++i) {
+                const QPointF pageOrig(origin.x(), origin.y() + i * strideMm * ppm);
+                const QRectF pagePx(pageOrig.x(), pageOrig.y(), doc.pageWidthMm * ppm, doc.pageHeightMm * ppm);
+                p.save();
+                p.setClipRect(pagePx);
+                p.fillRect(pagePx, resolvedBg(i));
+                CanvasRenderer::drawPattern(p, doc.paperMode, resolvedPat(i), pageOrig, ppm,
+                                            QRectF(0.0, 0.0, doc.pageWidthMm, doc.pageHeightMm),
+                                            doc.pageWidthMm, doc.pageHeightMm, true, resolvedPatCol(i));
+                p.restore();
+            }
+        } else {
+            p.fillRect(targetPx, doc.paperBgColor);
+            CanvasRenderer::drawPattern(p, doc.paperMode, doc.paperPattern, origin, ppm,
+                                        sliceMm, doc.pageWidthMm, doc.pageHeightMm,
+                                        false, doc.patternColor);
+        }
     } else if (!transparentBg) {
         p.fillRect(targetPx, Qt::white);
     }
@@ -134,12 +182,40 @@ void paintSlice(QPainter& p, const NoteDocument& doc, const QRectF& sliceMm,
 
 bool exportPdf(const NoteDocument& doc, const QString& outputPath,
                const NoteExporter::ExportOptions& opts, QString* outError) {
-    const QRectF regionMm = computeExportRegionMm(doc);
     const bool isFinite = (doc.paperMode == PaperMode::A4 || doc.paperMode == PaperMode::Custom);
-    const qreal sliceH = isFinite
-                             ? regionMm.height()
-                             : std::max(doc.pageHeightMm, regionMm.width() * (297.0 / 210.0));
-    const bool paginate = !isFinite && opts.pdfPaginate && (regionMm.height() > sliceH * 1.25);
+    const QRectF regionMm = computeExportRegionMm(doc);
+
+    if (isFinite) {
+        const int numPages = std::max(1, doc.pageCount);
+        const qreal strideMm = doc.pageHeightMm + kPageGapMm;
+
+        QPdfWriter writer(outputPath);
+        writer.setCreator("NoteApp");
+        writer.setTitle(doc.title.isEmpty() ? "Note" : doc.title);
+        writer.setResolution(opts.dpi);
+        writer.setPageMargins(QMarginsF(0.0, 0.0, 0.0, 0.0), QPageLayout::Millimeter);
+        writer.setPageSize(QPageSize(QSizeF(doc.pageWidthMm, doc.pageHeightMm), QPageSize::Millimeter));
+
+        QPainter painter;
+        if (!painter.begin(&writer)) {
+            if (outError) *outError = "Could not open output PDF file for writing.";
+            return false;
+        }
+        const qreal ppm = static_cast<qreal>(opts.dpi) / 25.4;
+        for (int i = 0; i < numPages; ++i) {
+            if (i > 0) writer.newPage();
+            const QRectF slice(0.0, i * strideMm, doc.pageWidthMm, doc.pageHeightMm);
+            painter.save();
+            painter.setClipRect(QRectF(0.0, 0.0, doc.pageWidthMm * ppm, doc.pageHeightMm * ppm));
+            paintSlice(painter, doc, slice, ppm, opts.includePaper, false, i);
+            painter.restore();
+        }
+        painter.end();
+        return true;
+    }
+
+    const qreal sliceH = std::max(doc.pageHeightMm, regionMm.width() * (297.0 / 210.0));
+    const bool paginate = opts.pdfPaginate && (regionMm.height() > sliceH * 1.25);
 
     const qreal pageW = regionMm.width();
     const qreal pageH = paginate ? sliceH : regionMm.height();

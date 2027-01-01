@@ -51,11 +51,19 @@ QIcon makeEraserToolIcon();
 QIcon makeLassoToolIcon();
 QIcon makeLaserToolIcon(const QColor& laserColor);
 QIcon makeStickerToolIcon();
+QIcon makeShapesToolIcon(const QColor& accentColor);
+QIcon makeMicToolIcon(bool isRecording);
 
 // Folder symbol catalog & crisp vector renderer (used on folder cards, sidebar badges & picker).
 QStringList folderSymbolIds();
 void drawFolderSymbol(QPainter& p, const QString& symbolId, const QRectF& rect, const QColor& color);
 QIcon makeFolderSidebarIcon(const QString& symbolId, const QColor& color);
 QIcon makeFolderSymbolPickerIcon(const QString& symbolId, const QColor& color, bool selected);
+
+// Left Advanced Tools Sidebar icons (Calculator, AI Sparkle, Study Timer, Sidebar Toggle).
+QIcon makeCalculatorIcon(bool active);
+QIcon makeAiSparkleIcon(bool active);
+QIcon makeTimerIcon(bool active);
+QIcon makeSidebarToggleIcon(bool open);
 
 } // namespace Icons

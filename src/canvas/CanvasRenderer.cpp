@@ -74,10 +74,23 @@ namespace CanvasRenderer {
 void applyClipForPaperMode(QPainter& painter, PaperMode mode,
                            const QPointF& origin, qreal ppm,
                            qreal pageWidthMm, qreal pageHeightMm,
-                           const InfiniteLock& infiniteLock) {
+                           const InfiniteLock& infiniteLock,
+                           int pageCount) {
     if (mode == PaperMode::A4 || mode == PaperMode::Custom) {
-        painter.setClipRect(QRectF(origin.x(), origin.y(),
-                                   pageWidthMm * ppm, pageHeightMm * ppm));
+        const int count = std::max(1, pageCount);
+        if (count == 1) {
+            painter.setClipRect(QRectF(origin.x(), origin.y(),
+                                       pageWidthMm * ppm, pageHeightMm * ppm));
+        } else {
+            const qreal stridePx = (pageHeightMm + kPageGapMm) * ppm;
+            const qreal wPx = pageWidthMm * ppm;
+            const qreal hPx = pageHeightMm * ppm;
+            QPainterPath clipPath;
+            for (int i = 0; i < count; ++i) {
+                clipPath.addRect(QRectF(origin.x(), origin.y() + i * stridePx, wPx, hPx));
+            }
+            painter.setClipPath(clipPath);
+        }
     } else if (mode == PaperMode::HalfInfinite || mode == PaperMode::Infinite) {
         constexpr qreal kHeadroomMm = 24.0;
         const bool lockTop = (mode == PaperMode::HalfInfinite) || infiniteLock.blockTop;
@@ -214,7 +227,9 @@ void drawPaperBackground(QPainter& painter, const QRect& widgetRect,
                          const QPointF& origin, qreal ppm, qreal zoom,
                          qreal pageWidthMm, qreal pageHeightMm,
                          const QPointF& homeWorldPt,
-                         const QColor& bgColor, const QColor& patternColor) {
+                         const QColor& bgColor, const QColor& patternColor,
+                         int pageCount,
+                         const std::vector<PageStyleOverride>& pageStyles) {
     const QRectF visWorld((QPointF(0.0, 0.0) - origin) / ppm,
                           (QPointF(widgetRect.width(), widgetRect.height()) - origin) / ppm);
 
@@ -252,34 +267,74 @@ void drawPaperBackground(QPainter& painter, const QRect& widgetRect,
         return;
     }
 
-    // Finite page mode (A4 or Custom).
+    // Finite multi-page mode (A4 or Custom): render only visible pages in O(visible)!
     painter.fillRect(widgetRect, QColor("#E8EAED"));
 
-    const QRectF paper(origin.x(), origin.y(), pageWidthMm * ppm, pageHeightMm * ppm);
+    const int count = std::max(1, pageCount);
+    const qreal strideMm = pageHeightMm + kPageGapMm;
+    const int firstVis = std::clamp(
+        static_cast<int>(std::floor((visWorld.top() - kPageGapMm) / strideMm)), 0, count - 1);
+    const int lastVis = std::clamp(
+        static_cast<int>(std::floor((visWorld.bottom() + kPageGapMm) / strideMm)), 0, count - 1);
 
-    painter.setPen(Qt::NoPen);
-    painter.setBrush(QColor(0, 0, 0, 28));
-    painter.drawRoundedRect(paper.translated(0.0, 4.0 * zoom), 4.0, 4.0);
+    for (int i = firstVis; i <= lastVis; ++i) {
+        const qreal pageTopMm = i * strideMm;
+        const QPointF pageOrigin(origin.x(), origin.y() + pageTopMm * ppm);
+        const QRectF paper(pageOrigin.x(), pageOrigin.y(), pageWidthMm * ppm, pageHeightMm * ppm);
 
-    painter.setPen(QPen(QColor("#D0D5DD"), 1.0));
-    painter.setBrush(bgColor);
-    painter.drawRoundedRect(paper, 2.0, 2.0);
+        const QRectF visPaperPx = paper.intersected(QRectF(widgetRect));
+        if (visPaperPx.isEmpty()) {
+            continue;
+        }
 
-    const QRectF visPaperPx = paper.intersected(QRectF(widgetRect));
-    if (visPaperPx.isEmpty()) {
-        return;
+        // Resolve per-page layout override (falls back cleanly to document defaults).
+        QColor pageBg = bgColor;
+        PaperPattern pagePat = pattern;
+        QColor pagePatCol = patternColor;
+        if (static_cast<size_t>(i) < pageStyles.size()) {
+            const PageStyleOverride& ov = pageStyles[static_cast<size_t>(i)];
+            if (ov.hasBgColor && ov.bgColor.isValid()) pageBg = ov.bgColor;
+            if (ov.hasPattern) pagePat = ov.pattern;
+            if (ov.hasPatternColor && ov.patternColor.isValid()) pagePatCol = ov.patternColor;
+        }
+
+        // Soft page shadow + crisp paper sheet
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(0, 0, 0, 28));
+        painter.drawRoundedRect(paper.translated(0.0, 4.0 * zoom), 4.0, 4.0);
+
+        painter.setPen(QPen(QColor("#CBD5E1"), 1.0));
+        painter.setBrush(pageBg);
+        painter.drawRoundedRect(paper, 2.0, 2.0);
+
+        const QRectF visLocalMm((visPaperPx.topLeft() - pageOrigin) / ppm,
+                                (visPaperPx.bottomRight() - pageOrigin) / ppm);
+        const QRectF clippedLocalMm = visLocalMm.intersected(
+            QRectF(0.3, 0.3, pageWidthMm - 0.6, pageHeightMm - 0.6));
+
+        painter.save();
+        painter.setClipRect(paper);
+        drawPattern(painter, mode, pagePat, pageOrigin, ppm, clippedLocalMm,
+                    pageWidthMm, pageHeightMm, true, pagePatCol);
+        painter.restore();
+
+        // Subtle page number label in bottom-right corner when multi-page (or A4/Custom).
+        if (count > 1 && paper.width() > 90.0) {
+            painter.save();
+            QFont f = painter.font();
+            f.setPointSizeF(8.5);
+            f.setWeight(QFont::DemiBold);
+            painter.setFont(f);
+            const QString lbl = QString("%1 / %2").arg(i + 1).arg(count);
+            const QRectF badgeRect(paper.right() - 54.0, paper.bottom() - 24.0, 46.0, 18.0);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(QColor(15, 23, 42, 24));
+            painter.drawRoundedRect(badgeRect, 9.0, 9.0);
+            painter.setPen(QColor("#64748B"));
+            painter.drawText(badgeRect, Qt::AlignCenter, lbl);
+            painter.restore();
+        }
     }
-
-    const QRectF visPaperMm((visPaperPx.topLeft() - origin) / ppm,
-                            (visPaperPx.bottomRight() - origin) / ppm);
-    const QRectF clippedMm = visPaperMm.intersected(
-        QRectF(0.3, 0.3, pageWidthMm - 0.6, pageHeightMm - 0.6));
-
-    painter.save();
-    painter.setClipRect(paper);
-    drawPattern(painter, mode, pattern, origin, ppm, clippedMm,
-                pageWidthMm, pageHeightMm, true, patternColor);
-    painter.restore();
 }
 
 void drawStroke(QPainter& painter, const Stroke& stroke,

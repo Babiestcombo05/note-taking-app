@@ -7,6 +7,7 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QEvent>
+#include <QFontMetricsF>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
@@ -18,10 +19,12 @@
 #include <QResizeEvent>
 #include <QTabletEvent>
 #include <QTouchEvent>
+#include <QUuid>
 #include <QWheelEvent>
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <optional>
 
 namespace {
@@ -126,6 +129,9 @@ void Canvas::setToolMode(ToolMode mode) {
     }
     if (m_isRotatingSelection) {
         endSelectionRotate();
+    }
+    if (m_scalingSelectionCorner >= 0) {
+        endSelectionScale();
     }
     if (m_editingLineEndpoint >= 0) {
         endLineEndpointEdit();
@@ -260,6 +266,24 @@ void Canvas::setLaserHoldMs(int ms) {
     m_laserHoldMs = std::clamp(ms, 300, 2500);
 }
 
+QColor Canvas::selectionSampleColor() const {
+    for (size_t idx : m_selectedIndices) {
+        if (idx < m_strokes.size()) {
+            return m_strokes[idx].color;
+        }
+    }
+    return m_penColor;
+}
+
+qreal Canvas::selectionSampleWidthMm() const {
+    for (size_t idx : m_selectedIndices) {
+        if (idx < m_strokes.size()) {
+            return m_strokes[idx].baseWidth;
+        }
+    }
+    return m_penWidthMm;
+}
+
 std::vector<Stroke> Canvas::selectedStrokesCopy() const {
     std::vector<Stroke> out;
     out.reserve(m_selectedIndices.size());
@@ -308,6 +332,298 @@ void Canvas::insertSticker(const Sticker& sticker) {
     update();
 }
 
+void Canvas::insertGeometricShape(GeometricShapeKind kind, int customSides) {
+    QPointF origin;
+    qreal ppm = 1.0;
+    computeView(origin, ppm);
+    const QRectF visWorld = visibleWorldRect(origin, ppm);
+    const QPointF centerMm = visWorld.center();
+
+    // Scale comfortably to the current viewport so shapes look great at any zoom level.
+    const qreal r = std::clamp(std::min(visWorld.width(), visWorld.height()) * 0.16, 10.0, 38.0);
+    constexpr qreal kPi = 3.14159265358979323846;
+    constexpr qreal kP = 0.55;
+
+    auto makeBaseStroke = [&]() -> Stroke {
+        Stroke s;
+        s.color = m_penColor;
+        s.baseWidth = std::max(0.35, m_penWidthMm);
+        s.penType = (m_penType == PenType::Highlighter) ? PenType::Stylus : m_penType;
+        s.pressureSensitivity = 0.0; // Crisp uniform geometric line weight
+        s.lineStyle = m_penLineStyle;
+        return s;
+    };
+
+    // Builds a closed or open polyline with razor-sharp corners under quadratic Bezier rendering.
+    auto buildCrispPolyline = [&](const std::vector<QPointF>& verts, bool closed) -> std::vector<StrokePoint> {
+        std::vector<StrokePoint> pts;
+        if (verts.size() < 2) {
+            return pts;
+        }
+        const size_t segCount = closed ? verts.size() : (verts.size() - 1);
+        pts.reserve(segCount * 3 + 1);
+        for (size_t i = 0; i < segCount; ++i) {
+            const QPointF& a = verts[i];
+            const QPointF& b = verts[(i + 1) % verts.size()];
+            if (i == 0) {
+                pts.push_back(StrokePoint{a, kP});
+            }
+            pts.push_back(StrokePoint{a + (b - a) * 0.02, kP});
+            pts.push_back(StrokePoint{a + (b - a) * 0.98, kP});
+            pts.push_back(StrokePoint{b, kP});
+        }
+        return pts;
+    };
+
+    auto buildPolygonPoints = [&](int sides, qreal radius, qreal startAngleRad) -> std::vector<StrokePoint> {
+        std::vector<QPointF> verts;
+        const int n = std::clamp(sides, 3, 24);
+        verts.reserve(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            const qreal a = startAngleRad + (2.0 * kPi * i) / n;
+            verts.push_back(QPointF(centerMm.x() + radius * std::cos(a),
+                                    centerMm.y() + radius * std::sin(a)));
+        }
+        return buildCrispPolyline(verts, true);
+    };
+
+    std::vector<Stroke> created;
+    QString label = "Shape";
+
+    switch (kind) {
+    case GeometricShapeKind::Square: {
+        Stroke s = makeBaseStroke();
+        const qreal h = r * 0.88;
+        s.shapeKind = StrokeShapeKind::Rectangle;
+        s.shapeCenterMm = centerMm;
+        s.shapeHalfW = h;
+        s.shapeHalfH = h;
+        s.shapeAngleRad = 0.0;
+        s.points = ShapeRecognizer::buildRectStrokePoints(centerMm, h, h, 0.0, kP);
+        created.push_back(std::move(s));
+        label = "Square";
+        break;
+    }
+    case GeometricShapeKind::Rectangle: {
+        Stroke s = makeBaseStroke();
+        const qreal hw = r * 1.25;
+        const qreal hh = r * 0.78;
+        s.shapeKind = StrokeShapeKind::Rectangle;
+        s.shapeCenterMm = centerMm;
+        s.shapeHalfW = hw;
+        s.shapeHalfH = hh;
+        s.shapeAngleRad = 0.0;
+        s.points = ShapeRecognizer::buildRectStrokePoints(centerMm, hw, hh, 0.0, kP);
+        created.push_back(std::move(s));
+        label = "Rectangle";
+        break;
+    }
+    case GeometricShapeKind::Circle: {
+        Stroke s = makeBaseStroke();
+        s.shapeKind = StrokeShapeKind::Ellipse;
+        s.shapeCenterMm = centerMm;
+        s.shapeHalfW = r;
+        s.shapeHalfH = r;
+        s.shapeAngleRad = 0.0;
+        s.points = ShapeRecognizer::buildEllipseStrokePoints(centerMm, r, r, 0.0, kP);
+        created.push_back(std::move(s));
+        label = "Circle";
+        break;
+    }
+    case GeometricShapeKind::Ellipse: {
+        Stroke s = makeBaseStroke();
+        const qreal hw = r * 1.32;
+        const qreal hh = r * 0.76;
+        s.shapeKind = StrokeShapeKind::Ellipse;
+        s.shapeCenterMm = centerMm;
+        s.shapeHalfW = hw;
+        s.shapeHalfH = hh;
+        s.shapeAngleRad = 0.0;
+        s.points = ShapeRecognizer::buildEllipseStrokePoints(centerMm, hw, hh, 0.0, kP);
+        created.push_back(std::move(s));
+        label = "Ellipse";
+        break;
+    }
+    case GeometricShapeKind::Triangle: {
+        Stroke s = makeBaseStroke();
+        s.points = buildPolygonPoints(3, r * 1.06, -kPi * 0.5);
+        created.push_back(std::move(s));
+        label = "Triangle";
+        break;
+    }
+    case GeometricShapeKind::RightTriangle: {
+        Stroke s = makeBaseStroke();
+        const qreal hw = r * 0.95;
+        const qreal hh = r * 0.85;
+        const QPointF bl(centerMm.x() - hw, centerMm.y() + hh);
+        const QPointF br(centerMm.x() + hw, centerMm.y() + hh);
+        const QPointF tl(centerMm.x() - hw, centerMm.y() - hh);
+        s.points = buildCrispPolyline({bl, br, tl}, true);
+        created.push_back(std::move(s));
+        label = "Right Triangle";
+        break;
+    }
+    case GeometricShapeKind::Diamond: {
+        Stroke s = makeBaseStroke();
+        const qreal hw = r * 0.82;
+        const qreal hh = r * 1.12;
+        const QPointF t(centerMm.x(), centerMm.y() - hh);
+        const QPointF ri(centerMm.x() + hw, centerMm.y());
+        const QPointF b(centerMm.x(), centerMm.y() + hh);
+        const QPointF l(centerMm.x() - hw, centerMm.y());
+        s.points = buildCrispPolyline({t, ri, b, l}, true);
+        created.push_back(std::move(s));
+        label = "Diamond";
+        break;
+    }
+    case GeometricShapeKind::Pentagon: {
+        Stroke s = makeBaseStroke();
+        s.points = buildPolygonPoints(5, r, -kPi * 0.5);
+        created.push_back(std::move(s));
+        label = "Pentagon";
+        break;
+    }
+    case GeometricShapeKind::Hexagon: {
+        Stroke s = makeBaseStroke();
+        s.points = buildPolygonPoints(6, r, 0.0);
+        created.push_back(std::move(s));
+        label = "Hexagon";
+        break;
+    }
+    case GeometricShapeKind::Octagon: {
+        Stroke s = makeBaseStroke();
+        s.points = buildPolygonPoints(8, r, kPi / 8.0);
+        created.push_back(std::move(s));
+        label = "Octagon";
+        break;
+    }
+    case GeometricShapeKind::Star: {
+        Stroke s = makeBaseStroke();
+        const qreal rOut = r * 1.06;
+        const qreal rIn = rOut * 0.42;
+        std::vector<QPointF> verts;
+        verts.reserve(10);
+        for (int i = 0; i < 10; ++i) {
+            const qreal rad = (i % 2 == 0) ? rOut : rIn;
+            const qreal a = -kPi * 0.5 + (kPi * i) / 5.0;
+            verts.push_back(QPointF(centerMm.x() + rad * std::cos(a),
+                                    centerMm.y() + rad * std::sin(a)));
+        }
+        s.points = buildCrispPolyline(verts, true);
+        created.push_back(std::move(s));
+        label = "Star";
+        break;
+    }
+    case GeometricShapeKind::Line: {
+        Stroke s = makeBaseStroke();
+        s.shapeKind = StrokeShapeKind::Line;
+        const qreal hw = r * 1.35;
+        s.points = {{QPointF(centerMm.x() - hw, centerMm.y()), kP},
+                    {QPointF(centerMm.x() + hw, centerMm.y()), kP}};
+        created.push_back(std::move(s));
+        label = "Straight Line";
+        break;
+    }
+    case GeometricShapeKind::Arrow:
+    case GeometricShapeKind::DoubleArrow: {
+        const qreal hw = r * 1.35;
+        const qreal head = r * 0.34;
+        const QPointF p0(centerMm.x() - hw, centerMm.y());
+        const QPointF p1(centerMm.x() + hw, centerMm.y());
+        Stroke shaft = makeBaseStroke();
+        shaft.points = {{p0, kP}, {p1, kP}};
+        created.push_back(std::move(shaft));
+
+        Stroke rHead = makeBaseStroke();
+        rHead.points = buildCrispPolyline({
+            QPointF(p1.x() - head, p1.y() - head * 0.62),
+            p1,
+            QPointF(p1.x() - head, p1.y() + head * 0.62)
+        }, false);
+        created.push_back(std::move(rHead));
+
+        if (kind == GeometricShapeKind::DoubleArrow) {
+            Stroke lHead = makeBaseStroke();
+            lHead.points = buildCrispPolyline({
+                QPointF(p0.x() + head, p0.y() - head * 0.62),
+                p0,
+                QPointF(p0.x() + head, p0.y() + head * 0.62)
+            }, false);
+            created.push_back(std::move(lHead));
+            label = "Double Arrow";
+        } else {
+            label = "Arrow";
+        }
+        break;
+    }
+    case GeometricShapeKind::Axes2D: {
+        const qreal arm = r * 1.25;
+        const qreal head = r * 0.24;
+        // X-axis + crisp arrowhead
+        Stroke xAxis = makeBaseStroke();
+        xAxis.points = {{QPointF(centerMm.x() - arm, centerMm.y()), kP},
+                        {QPointF(centerMm.x() + arm, centerMm.y()), kP}};
+        created.push_back(std::move(xAxis));
+        Stroke xHead = makeBaseStroke();
+        xHead.points = buildCrispPolyline({
+            QPointF(centerMm.x() + arm - head, centerMm.y() - head * 0.58),
+            QPointF(centerMm.x() + arm, centerMm.y()),
+            QPointF(centerMm.x() + arm - head, centerMm.y() + head * 0.58)
+        }, false);
+        created.push_back(std::move(xHead));
+
+        // Y-axis + crisp arrowhead
+        Stroke yAxis = makeBaseStroke();
+        yAxis.points = {{QPointF(centerMm.x(), centerMm.y() + arm), kP},
+                        {QPointF(centerMm.x(), centerMm.y() - arm), kP}};
+        created.push_back(std::move(yAxis));
+        Stroke yHead = makeBaseStroke();
+        yHead.points = buildCrispPolyline({
+            QPointF(centerMm.x() - head * 0.58, centerMm.y() - arm + head),
+            QPointF(centerMm.x(), centerMm.y() - arm),
+            QPointF(centerMm.x() + head * 0.58, centerMm.y() - arm + head)
+        }, false);
+        created.push_back(std::move(yHead));
+        label = "XY Axes";
+        break;
+    }
+    case GeometricShapeKind::RegularNGon: {
+        const int n = std::clamp(customSides, 3, 20);
+        Stroke s = makeBaseStroke();
+        s.points = buildPolygonPoints(n, r, -kPi * 0.5);
+        created.push_back(std::move(s));
+        label = QString("%1-gon").arg(n);
+        break;
+    }
+    }
+
+    if (created.empty()) {
+        return;
+    }
+
+    pushUndoSnapshot(m_strokes);
+    std::vector<size_t> newSelection;
+    newSelection.reserve(created.size());
+    QRectF touchedBounds;
+    for (Stroke& s : created) {
+        StrokeMath::recomputeBounds(s);
+        touchedBounds = touchedBounds.isEmpty() ? s.boundsMm : touchedBounds.united(s.boundsMm);
+        stampStrokeToCache(s);
+        newSelection.push_back(m_strokes.size());
+        m_strokes.push_back(std::move(s));
+    }
+    maybeAutoAppendPage(touchedBounds);
+
+    m_selectedImageIndex = -1;
+    m_lassoRegionMm = QRectF();
+    m_selectedIndices = std::move(newSelection);
+    recomputeSelectionBounds();
+    m_toolMode = ToolMode::Lasso;
+    emit toolModeChanged(ToolMode::Lasso);
+    showToast(label + " inserted");
+    update();
+}
+
 void Canvas::showToastMessage(const QString& text) {
     showToast(text);
 }
@@ -319,6 +635,8 @@ NoteDocument Canvas::exportDocument(const QString& title) const {
     doc.paperPattern = m_paperPattern;
     doc.pageWidthMm = m_pageWidthMm;
     doc.pageHeightMm = m_pageHeightMm;
+    doc.pageCount = m_pageCount;
+    doc.pageStyles = m_pageStyles;
     doc.infiniteLock = m_infiniteLock;
     doc.paperBgColor = m_paperBgColor;
     doc.patternColor = m_patternColor;
@@ -327,6 +645,8 @@ NoteDocument Canvas::exportDocument(const QString& title) const {
     doc.coverImage = m_noteCoverImage;
     doc.strokes = m_strokes;
     doc.images = m_images;
+    doc.audioClips = m_audioClips;
+    doc.audioPins = m_audioPins;
     for (CanvasImage& ci : doc.images) {
         ci.hiResTile = QImage();
         ci.hiResLocalRectMm = QRectF();
@@ -347,6 +667,7 @@ void Canvas::loadDocument(const NoteDocument& doc) {
     m_isSelectingLasso = false;
     m_isDraggingSelection = false;
     m_isRotatingSelection = false;
+    m_scalingSelectionCorner = -1;
     m_editingLineEndpoint = -1;
     m_editingRectCorner = -1;
     m_isRotatingRect = false;
@@ -356,9 +677,11 @@ void Canvas::loadDocument(const NoteDocument& doc) {
     m_laserStrokes.clear();
     m_draggingStrokes.clear();
     m_rotateOriginalStrokes.clear();
+    m_scaleOriginalStrokes.clear();
     m_selectedIndices.clear();
     m_selectedImageIndex = -1;
     m_selectionBoundsMm = QRectF();
+    m_lassoRegionMm = QRectF();
     m_showPasteBarAtAnchor = false;
     m_undoStack.clear();
     m_redoStack.clear();
@@ -367,6 +690,8 @@ void Canvas::loadDocument(const NoteDocument& doc) {
     m_paperPattern = doc.paperPattern;
     m_pageWidthMm = doc.pageWidthMm;
     m_pageHeightMm = doc.pageHeightMm;
+    m_pageCount = std::max(1, doc.pageCount);
+    m_pageStyles = doc.pageStyles;
     m_infiniteLock = doc.infiniteLock;
     m_paperBgColor = doc.paperBgColor;
     m_patternColor = doc.patternColor;
@@ -375,11 +700,22 @@ void Canvas::loadDocument(const NoteDocument& doc) {
     m_noteCoverImage = doc.coverImage;
     m_strokes = doc.strokes;
     m_images = doc.images;
+    m_audioClips = doc.audioClips;
+    m_audioPins = doc.audioPins;
+    m_audioReplayActive = false;
+    m_audioReplayPlaying = false;
+    m_audioReplayClipId.clear();
+    m_audioReplayPosMs = 0;
+    m_draggingAudioPinIndex = -1;
+    m_audioPinTouchId = -1;
+    m_audioPinMoved = false;
+    clearReplayCaches();
 
     clampPan();
     resetInkCache();
     emit zoomChanged(m_zoom);
     emit paperStyleChanged();
+    emit pageCountChanged(m_pageCount);
     emitUndoRedoState();
     update();
 }
@@ -389,6 +725,148 @@ void Canvas::clearDocument() {
     // so folders/files can be cleanly renamed, moved, or deleted on Windows!
     loadDocument(NoteDocument{});
     m_clipboardImage = QImage{};
+}
+
+void Canvas::addAudioClip(const AudioClip& clip) {
+    m_audioClips.push_back(clip);
+    emit documentModified();
+}
+
+void Canvas::removeAudioClip(const QString& clipId) {
+    const auto oldSize = m_audioClips.size();
+    m_audioClips.erase(
+        std::remove_if(m_audioClips.begin(), m_audioClips.end(),
+                       [&](const AudioClip& c) { return c.id == clipId; }),
+        m_audioClips.end());
+    const auto oldPins = m_audioPins.size();
+    m_audioPins.erase(
+        std::remove_if(m_audioPins.begin(), m_audioPins.end(),
+                       [&](const AudioPin& p) { return p.clipId == clipId; }),
+        m_audioPins.end());
+    if (m_audioPins.size() != oldPins) {
+        m_draggingAudioPinIndex = -1;
+        m_audioPinTouchId = -1;
+    }
+    if (m_audioClips.size() != oldSize || m_audioPins.size() != oldPins) {
+        if (m_audioReplayActive && m_audioReplayClipId == clipId) {
+            m_audioReplayActive = false;
+            m_audioReplayPlaying = false;
+            m_audioReplayClipId.clear();
+            clearReplayCaches();
+        }
+        update();
+        emit documentModified();
+    }
+}
+
+void Canvas::addAudioPinForClip(const AudioClip& clip) {
+    if (clip.id.isEmpty()) {
+        return;
+    }
+    QPointF origin;
+    qreal ppm = 1.0;
+    computeView(origin, ppm);
+    const QRectF visWorld = visibleWorldRect(origin, ppm);
+    const QRectF paddedVis = visWorld.adjusted(-20.0, -20.0, 20.0, 20.0);
+
+    // Smart placement: if the earliest synced stroke for this recording is visible on screen,
+    // place the sticker right next to it; otherwise place it at the center of the current view!
+    bool foundStroke = false;
+    qint64 earliestMs = std::numeric_limits<qint64>::max();
+    QRectF earliestBounds;
+    for (const Stroke& s : m_strokes) {
+        if (s.audioRecordingId != clip.id) {
+            continue;
+        }
+        const QRectF b = StrokeMath::paddedBoundsMm(s);
+        if (!paddedVis.intersects(b)) {
+            continue;
+        }
+        const qint64 t = (s.audioStartMs >= 0) ? s.audioStartMs : 0;
+        if (!foundStroke || t < earliestMs) {
+            foundStroke = true;
+            earliestMs = t;
+            earliestBounds = b;
+        }
+    }
+
+    QPointF targetMm = visWorld.center();
+    if (foundStroke) {
+        const qreal insetX = std::min(22.0, visWorld.width() * 0.25);
+        const qreal insetY = std::min(14.0, visWorld.height() * 0.25);
+        const qreal px = std::clamp(earliestBounds.left() + 18.0,
+                                    visWorld.left() + insetX, visWorld.right() - insetX);
+        const qreal py = std::clamp(earliestBounds.top() - 9.0,
+                                    visWorld.top() + insetY, visWorld.bottom() - insetY);
+        targetMm = QPointF(px, py);
+    }
+
+    // Gently stagger if another sticker is already right at that spot.
+    for (int tries = 0; tries < 10; ++tries) {
+        bool clash = false;
+        for (const AudioPin& existing : m_audioPins) {
+            if (std::hypot(existing.posMm.x() - targetMm.x(),
+                           existing.posMm.y() - targetMm.y()) < 10.0) {
+                clash = true;
+                break;
+            }
+        }
+        if (!clash) break;
+        targetMm += QPointF(5.0, 9.0);
+    }
+
+    AudioPin pin;
+    pin.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    pin.clipId = clip.id;
+    pin.label = clip.title.isEmpty() ? QString("Audio") : clip.title;
+    pin.durationMs = clip.durationMs;
+    pin.posMm = targetMm;
+    m_audioPins.push_back(std::move(pin));
+
+    emit documentModified();
+    showToast("Audio sticker placed — drag next to your notes!");
+    update();
+}
+
+void Canvas::removeAudioPin(const QString& pinId) {
+    const auto oldSize = m_audioPins.size();
+    m_audioPins.erase(
+        std::remove_if(m_audioPins.begin(), m_audioPins.end(),
+                       [&](const AudioPin& p) { return p.id == pinId; }),
+        m_audioPins.end());
+    if (m_audioPins.size() != oldSize) {
+        m_draggingAudioPinIndex = -1;
+        m_audioPinTouchId = -1;
+        m_audioPinMoved = false;
+        emit documentModified();
+        showToast("Audio sticker removed");
+        update();
+    }
+}
+
+void Canvas::setAudioRecordingContext(const QString& recId, std::function<qint64()> clockFn) {
+    m_activeAudioRecId = recId;
+    m_audioRecClockFn = std::move(clockFn);
+}
+
+void Canvas::setAudioReplayState(bool active, const QString& clipId, qint64 posMs, bool playing) {
+    const QString normClip = active ? clipId : QString();
+    const qint64 normPos = std::max<qint64>(0, posMs);
+    const bool normPlaying = active && playing;
+    const bool changed = (m_audioReplayActive != active) ||
+                         (m_audioReplayPlaying != normPlaying) ||
+                         (m_audioReplayClipId != normClip) ||
+                         (m_audioReplayPosMs != normPos);
+    m_audioReplayActive = active;
+    m_audioReplayPlaying = normPlaying;
+    m_audioReplayClipId = normClip;
+    m_audioReplayPosMs = normPos;
+    if (!active) {
+        clearReplayCaches();
+    }
+    if (changed) {
+        update();
+    }
 }
 
 void Canvas::setLineSnapEnabled(bool enabled) {
@@ -563,7 +1041,6 @@ void Canvas::pushAddStrokeUndo() {
     emitUndoRedoState();
     emit documentModified();
 }
-
 void Canvas::pushUndoSnapshot(std::vector<Stroke> snapshot) {
     UndoEntry e;
     e.kind = UndoEntry::Kind::Snapshot;
@@ -576,7 +1053,6 @@ void Canvas::pushUndoSnapshot(std::vector<Stroke> snapshot) {
     emitUndoRedoState();
     emit documentModified();
 }
-
 void Canvas::pushPaperStyleUndo() {
     UndoEntry e;
     e.kind = UndoEntry::Kind::PaperStyle;
@@ -586,6 +1062,8 @@ void Canvas::pushPaperStyleUndo() {
     e.paperPattern = m_paperPattern;
     e.pageWidthMm = m_pageWidthMm;
     e.pageHeightMm = m_pageHeightMm;
+    e.pageCount = m_pageCount;
+    e.pageStyles = m_pageStyles;
     e.infiniteLock = m_infiniteLock;
     m_undoStack.push_back(std::move(e));
     if (m_undoStack.size() > kMaxUndoSteps) {
@@ -613,6 +1091,674 @@ void Canvas::pushImagesUndo() {
     m_redoStack.clear();
     emitUndoRedoState();
     emit documentModified();
+}
+
+void Canvas::pushPageEditUndo() {
+    UndoEntry e;
+    e.kind = UndoEntry::Kind::PageEdit;
+    e.snapshot = m_strokes;
+    e.images = m_images;
+    for (CanvasImage& ci : e.images) {
+        ci.hiResTile = QImage();
+        ci.hiResLocalRectMm = QRectF();
+        ci.hiResPpmDpr = 0.0;
+    }
+    e.pageCount = m_pageCount;
+    e.pageStyles = m_pageStyles;
+    m_undoStack.push_back(std::move(e));
+    if (m_undoStack.size() > kMaxUndoSteps) {
+        m_undoStack.erase(m_undoStack.begin());
+    }
+    m_redoStack.clear();
+    emitUndoRedoState();
+    emit documentModified();
+}
+
+int Canvas::pageIndexForY(qreal yMm) const {
+    const qreal stride = std::max(1.0, pageStrideMm());
+    const int idx = static_cast<int>(std::floor((yMm + kPageGapMm * 0.5) / stride));
+    return std::clamp(idx, 0, std::max(0, m_pageCount - 1));
+}
+
+int Canvas::currentVisiblePageIndex() const {
+    if (!isFinitePageMode()) {
+        return 0;
+    }
+    QPointF origin;
+    qreal ppm = 1.0;
+    computeView(origin, ppm);
+    const QRectF vis = visibleWorldRect(origin, ppm);
+    return pageIndexForY(vis.center().y());
+}
+
+PaperPattern Canvas::pagePatternFor(int pageIndex) const {
+    if (isFinitePageMode() && pageIndex >= 0 &&
+        static_cast<size_t>(pageIndex) < m_pageStyles.size() &&
+        m_pageStyles[static_cast<size_t>(pageIndex)].hasPattern) {
+        return m_pageStyles[static_cast<size_t>(pageIndex)].pattern;
+    }
+    return m_paperPattern;
+}
+
+QColor Canvas::pageBgColorFor(int pageIndex) const {
+    if (isFinitePageMode() && pageIndex >= 0 &&
+        static_cast<size_t>(pageIndex) < m_pageStyles.size() &&
+        m_pageStyles[static_cast<size_t>(pageIndex)].hasBgColor &&
+        m_pageStyles[static_cast<size_t>(pageIndex)].bgColor.isValid()) {
+        return m_pageStyles[static_cast<size_t>(pageIndex)].bgColor;
+    }
+    return m_paperBgColor;
+}
+
+QColor Canvas::pagePatternColorFor(int pageIndex) const {
+    if (isFinitePageMode() && pageIndex >= 0 &&
+        static_cast<size_t>(pageIndex) < m_pageStyles.size() &&
+        m_pageStyles[static_cast<size_t>(pageIndex)].hasPatternColor &&
+        m_pageStyles[static_cast<size_t>(pageIndex)].patternColor.isValid()) {
+        return m_pageStyles[static_cast<size_t>(pageIndex)].patternColor;
+    }
+    return m_patternColor;
+}
+
+PageStyleOverride Canvas::pageStyleOverride(int pageIndex) const {
+    if (pageIndex >= 0 && static_cast<size_t>(pageIndex) < m_pageStyles.size()) {
+        return m_pageStyles[static_cast<size_t>(pageIndex)];
+    }
+    return PageStyleOverride{};
+}
+
+void Canvas::setPagePattern(int pageIndex, PaperPattern pattern, bool recordUndo) {
+    if (!isFinitePageMode() || pageIndex < 0 || pageIndex >= m_pageCount) {
+        return;
+    }
+    PageStyleOverride ov = pageStyleOverride(pageIndex);
+    if (ov.hasPattern && ov.pattern == pattern) {
+        return;
+    }
+    ov.hasPattern = true;
+    ov.pattern = pattern;
+    setPageStyle(pageIndex, ov, recordUndo);
+}
+
+void Canvas::setPageBgColor(int pageIndex, const QColor& color, bool recordUndo) {
+    if (!isFinitePageMode() || pageIndex < 0 || pageIndex >= m_pageCount || !color.isValid()) {
+        return;
+    }
+    PageStyleOverride ov = pageStyleOverride(pageIndex);
+    if (ov.hasBgColor && ov.bgColor == color) {
+        return;
+    }
+    ov.hasBgColor = true;
+    ov.bgColor = color;
+    setPageStyle(pageIndex, ov, recordUndo);
+}
+
+void Canvas::setPageStyle(int pageIndex, const PageStyleOverride& style, bool recordUndo) {
+    if (!isFinitePageMode() || pageIndex < 0 || pageIndex >= m_pageCount) {
+        return;
+    }
+    if (pageStyleOverride(pageIndex) == style) {
+        return;
+    }
+    if (recordUndo) {
+        pushPaperStyleUndo();
+    }
+    if (static_cast<int>(m_pageStyles.size()) <= pageIndex) {
+        m_pageStyles.resize(static_cast<size_t>(pageIndex) + 1);
+    }
+    m_pageStyles[static_cast<size_t>(pageIndex)] = style;
+    emit paperStyleChanged();
+    if (!recordUndo) {
+        emit documentModified();
+    }
+    update();
+}
+
+void Canvas::resetPageStyleToDefault(int pageIndex, bool recordUndo) {
+    setPageStyle(pageIndex, PageStyleOverride{}, recordUndo);
+}
+
+void Canvas::maybeAutoAppendPage(const QRectF& touchedWorldMm) {
+    if (!isFinitePageMode() || m_pageCount >= 500 || touchedWorldMm.isEmpty()) {
+        return;
+    }
+    const qreal lastPageTop = (m_pageCount - 1) * pageStrideMm();
+    const qreal lastPageBottom = lastPageTop + m_pageHeightMm;
+    if (touchedWorldMm.bottom() >= lastPageTop && touchedWorldMm.top() <= lastPageBottom) {
+        ++m_pageCount;
+        emit pageCountChanged(m_pageCount);
+        emit documentModified();
+        showToast(QString("Page %1 added").arg(m_pageCount));
+    }
+}
+
+void Canvas::jumpToPage(int pageIndex) {
+    if (!isFinitePageMode()) {
+        return;
+    }
+    const int idx = std::clamp(pageIndex, 0, std::max(0, m_pageCount - 1));
+    stopInertia(false);
+    m_sharpTimer.stop();
+    m_isNavigating = false;
+    m_panMm = QPointF(0.0, idx * pageStrideMm());
+    clampPan();
+    m_inkCacheDirty = true;
+    update();
+}
+
+void Canvas::addPage() {
+    if (!isFinitePageMode() || m_pageCount >= 500) {
+        return;
+    }
+    pushPageEditUndo();
+    ++m_pageCount;
+    emit pageCountChanged(m_pageCount);
+    showToast(QString("Page %1 added").arg(m_pageCount));
+    update();
+}
+
+namespace {
+void shiftStrokeY(Stroke& s, qreal dy) {
+    for (StrokePoint& pt : s.points) {
+        pt.pos.ry() += dy;
+    }
+    s.boundsMm.translate(0.0, dy);
+    if (s.shapeKind == StrokeShapeKind::Rectangle || s.shapeKind == StrokeShapeKind::Ellipse) {
+        s.shapeCenterMm.ry() += dy;
+    }
+}
+} // namespace
+
+void Canvas::insertPageAfter(int pageIndex) {
+    if (!isFinitePageMode() || m_pageCount >= 500) {
+        return;
+    }
+    const int afterIdx = std::clamp(pageIndex, 0, std::max(0, m_pageCount - 1));
+    pushPageEditUndo();
+    clearSelection();
+
+    const qreal stride = pageStrideMm();
+    for (Stroke& s : m_strokes) {
+        if (pageIndexForY(s.boundsMm.center().y()) > afterIdx) {
+            shiftStrokeY(s, stride);
+        }
+    }
+    for (CanvasImage& ci : m_images) {
+        if (pageIndexForY(ci.centerMm.y()) > afterIdx) {
+            ci.centerMm.ry() += stride;
+        }
+    }
+    for (AudioPin& pin : m_audioPins) {
+        if (pageIndexForY(pin.posMm.y()) > afterIdx) {
+            pin.posMm.ry() += stride;
+        }
+    }
+    if (static_cast<int>(m_pageStyles.size()) < m_pageCount) {
+        m_pageStyles.resize(static_cast<size_t>(m_pageCount));
+    }
+    m_pageStyles.insert(m_pageStyles.begin() + (afterIdx + 1), PageStyleOverride{});
+    ++m_pageCount;
+    resetInkCache();
+    emit pageCountChanged(m_pageCount);
+    emit paperStyleChanged();
+    showToast(QString("Inserted Page %1").arg(afterIdx + 2));
+    update();
+}
+
+void Canvas::insertBlankWhitePageAfter(int pageIndex) {
+    if (!isFinitePageMode() || m_pageCount >= 500) {
+        return;
+    }
+    const int afterIdx = std::clamp(pageIndex, 0, std::max(0, m_pageCount - 1));
+    insertPageAfter(afterIdx);
+    PageStyleOverride blankWhite;
+    blankWhite.hasPattern = true;
+    blankWhite.pattern = PaperPattern::Blank;
+    blankWhite.hasBgColor = true;
+    blankWhite.bgColor = QColor("#FFFFFF");
+    setPageStyle(afterIdx + 1, blankWhite, false);
+    showToast(QString("Inserted Blank White Page %1").arg(afterIdx + 2));
+}
+
+void Canvas::duplicatePage(int pageIndex) {
+    if (!isFinitePageMode() || m_pageCount >= 500) {
+        return;
+    }
+    const int idx = std::clamp(pageIndex, 0, std::max(0, m_pageCount - 1));
+    pushPageEditUndo();
+    clearSelection();
+
+    const qreal stride = pageStrideMm();
+    std::vector<Stroke> clonedStrokes;
+    for (Stroke& s : m_strokes) {
+        const int p = pageIndexForY(s.boundsMm.center().y());
+        if (p > idx) {
+            shiftStrokeY(s, stride);
+        } else if (p == idx) {
+            Stroke copy = s;
+            shiftStrokeY(copy, stride);
+            clonedStrokes.push_back(std::move(copy));
+        }
+    }
+    for (Stroke& cs : clonedStrokes) {
+        m_strokes.push_back(std::move(cs));
+    }
+
+    std::vector<CanvasImage> clonedImages;
+    for (CanvasImage& ci : m_images) {
+        const int p = pageIndexForY(ci.centerMm.y());
+        if (p > idx) {
+            ci.centerMm.ry() += stride;
+        } else if (p == idx) {
+            CanvasImage copy = ci;
+            copy.centerMm.ry() += stride;
+            copy.hiResTile = QImage();
+            copy.hiResLocalRectMm = QRectF();
+            copy.hiResPpmDpr = 0.0;
+            clonedImages.push_back(std::move(copy));
+        }
+    }
+    for (CanvasImage& ci : clonedImages) {
+        m_images.push_back(std::move(ci));
+    }
+    for (AudioPin& pin : m_audioPins) {
+        if (pageIndexForY(pin.posMm.y()) > idx) {
+            pin.posMm.ry() += stride;
+        }
+    }
+    if (static_cast<int>(m_pageStyles.size()) < m_pageCount) {
+        m_pageStyles.resize(static_cast<size_t>(m_pageCount));
+    }
+    const PageStyleOverride dupStyle = m_pageStyles[static_cast<size_t>(idx)];
+    m_pageStyles.insert(m_pageStyles.begin() + (idx + 1), dupStyle);
+
+    ++m_pageCount;
+    resetInkCache();
+    emit pageCountChanged(m_pageCount);
+    emit paperStyleChanged();
+    showToast(QString("Duplicated Page %1").arg(idx + 1));
+    update();
+}
+
+void Canvas::movePage(int fromIndex, int toIndex) {
+    if (!isFinitePageMode() || m_pageCount <= 1) {
+        return;
+    }
+    const int from = std::clamp(fromIndex, 0, m_pageCount - 1);
+    const int to = std::clamp(toIndex, 0, m_pageCount - 1);
+    if (from == to) {
+        return;
+    }
+
+    pushPageEditUndo();
+    clearSelection();
+
+    // Compute exact destination slot for each original page index.
+    std::vector<int> order(static_cast<size_t>(m_pageCount));
+    for (int i = 0; i < m_pageCount; ++i) order[static_cast<size_t>(i)] = i;
+    const int moved = order[static_cast<size_t>(from)];
+    order.erase(order.begin() + from);
+    order.insert(order.begin() + to, moved);
+
+    std::vector<int> newSlot(static_cast<size_t>(m_pageCount), 0);
+    for (int slot = 0; slot < m_pageCount; ++slot) {
+        newSlot[static_cast<size_t>(order[static_cast<size_t>(slot)])] = slot;
+    }
+
+    const qreal stride = pageStrideMm();
+    for (Stroke& s : m_strokes) {
+        const int oldP = pageIndexForY(s.boundsMm.center().y());
+        const qreal dy = (newSlot[static_cast<size_t>(oldP)] - oldP) * stride;
+        if (std::abs(dy) > 1e-4) {
+            shiftStrokeY(s, dy);
+        }
+    }
+    for (CanvasImage& ci : m_images) {
+        const int oldP = pageIndexForY(ci.centerMm.y());
+        const qreal dy = (newSlot[static_cast<size_t>(oldP)] - oldP) * stride;
+        if (std::abs(dy) > 1e-4) {
+            ci.centerMm.ry() += dy;
+        }
+    }
+    for (AudioPin& pin : m_audioPins) {
+        const int oldP = pageIndexForY(pin.posMm.y());
+        const qreal dy = (newSlot[static_cast<size_t>(oldP)] - oldP) * stride;
+        if (std::abs(dy) > 1e-4) {
+            pin.posMm.ry() += dy;
+        }
+    }
+    if (!m_pageStyles.empty()) {
+        if (static_cast<int>(m_pageStyles.size()) < m_pageCount) {
+            m_pageStyles.resize(static_cast<size_t>(m_pageCount));
+        }
+        std::vector<PageStyleOverride> reordered(static_cast<size_t>(m_pageCount));
+        for (int oldP = 0; oldP < m_pageCount; ++oldP) {
+            reordered[static_cast<size_t>(newSlot[static_cast<size_t>(oldP)])] =
+                m_pageStyles[static_cast<size_t>(oldP)];
+        }
+        m_pageStyles = std::move(reordered);
+    }
+
+    resetInkCache();
+    emit paperStyleChanged();
+    showToast(QString("Moved Page %1").arg(from + 1) + QString::fromUtf8(" → ") + QString::number(to + 1));
+    update();
+}
+
+void Canvas::deletePage(int pageIndex) {
+    if (!isFinitePageMode()) {
+        return;
+    }
+    const int idx = std::clamp(pageIndex, 0, std::max(0, m_pageCount - 1));
+    pushPageEditUndo();
+    clearSelection();
+
+    const qreal stride = pageStrideMm();
+    // Remove strokes on idx; shift strokes after idx upward if deleting the page itself.
+    const bool keepSingleBlank = (m_pageCount <= 1);
+    std::vector<Stroke> keptStrokes;
+    keptStrokes.reserve(m_strokes.size());
+    for (Stroke& s : m_strokes) {
+        const int p = pageIndexForY(s.boundsMm.center().y());
+        if (p == idx) {
+            continue;
+        }
+        if (!keepSingleBlank && p > idx) {
+            shiftStrokeY(s, -stride);
+        }
+        keptStrokes.push_back(std::move(s));
+    }
+    m_strokes = std::move(keptStrokes);
+
+    std::vector<CanvasImage> keptImages;
+    keptImages.reserve(m_images.size());
+    for (CanvasImage& ci : m_images) {
+        const int p = pageIndexForY(ci.centerMm.y());
+        if (p == idx) {
+            continue;
+        }
+        if (!keepSingleBlank && p > idx) {
+            ci.centerMm.ry() -= stride;
+        }
+        keptImages.push_back(std::move(ci));
+    }
+    m_images = std::move(keptImages);
+
+    std::vector<AudioPin> keptPins;
+    keptPins.reserve(m_audioPins.size());
+    for (AudioPin& pin : m_audioPins) {
+        const int p = pageIndexForY(pin.posMm.y());
+        if (p == idx) {
+            continue;
+        }
+        if (!keepSingleBlank && p > idx) {
+            pin.posMm.ry() -= stride;
+        }
+        keptPins.push_back(std::move(pin));
+    }
+    m_audioPins = std::move(keptPins);
+
+    if (!keepSingleBlank) {
+        if (idx < static_cast<int>(m_pageStyles.size())) {
+            m_pageStyles.erase(m_pageStyles.begin() + idx);
+        }
+        --m_pageCount;
+        emit pageCountChanged(m_pageCount);
+        emit paperStyleChanged();
+        showToast(QString("Deleted Page %1").arg(idx + 1));
+    } else {
+        showToast("Cleared Page 1");
+    }
+    clampPan();
+    resetInkCache();
+    update();
+}
+
+QPixmap Canvas::renderPageThumbnail(int pageIndex, const QSize& logicalSize) const {
+    const int idx = std::clamp(pageIndex, 0, std::max(0, m_pageCount - 1));
+    constexpr qreal dpr = 2.0;
+    const int w = std::max(24, logicalSize.width());
+    const int h = std::max(24, logicalSize.height());
+
+    const QColor pageBg = pageBgColorFor(idx);
+    const PaperPattern pagePat = pagePatternFor(idx);
+    const QColor pagePatCol = pagePatternColorFor(idx);
+
+    QPixmap pm(qRound(w * dpr), qRound(h * dpr));
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(pageBg);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    const qreal ppm = std::min(w / std::max(1.0, m_pageWidthMm), h / std::max(1.0, m_pageHeightMm));
+    const qreal pageTopMm = idx * pageStrideMm();
+    const QRectF pageMm(0.0, pageTopMm, m_pageWidthMm, m_pageHeightMm);
+
+    // Draw pattern aligned cleanly to local page coordinates.
+    CanvasRenderer::drawPattern(p, m_paperMode, pagePat, QPointF(0.0, 0.0), ppm,
+                                QRectF(0.3, 0.3, m_pageWidthMm - 0.6, m_pageHeightMm - 0.6),
+                                m_pageWidthMm, m_pageHeightMm, true, pagePatCol);
+
+    const QPointF origin(0.0, -pageTopMm * ppm);
+
+    // Bottom layer: images/PDFs on this page.
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    for (const CanvasImage& ci : m_images) {
+        if (ci.image.isNull()) continue;
+        const qreal d = std::hypot(ci.halfW, ci.halfH);
+        const QRectF aabb(ci.centerMm.x() - d, ci.centerMm.y() - d, d * 2.0, d * 2.0);
+        if (!pageMm.intersects(aabb)) continue;
+        p.save();
+        p.translate(origin + ci.centerMm * ppm);
+        p.rotate(ci.angleRad * (180.0 / 3.14159265358979323846));
+        const QRectF dst(-ci.halfW * ppm, -ci.halfH * ppm, ci.halfW * 2.0 * ppm, ci.halfH * 2.0 * ppm);
+        p.drawImage(dst, ci.image);
+        p.restore();
+    }
+
+    // Middle layer: Highlighters.
+    for (const Stroke& s : m_strokes) {
+        if (s.penType == PenType::Highlighter && pageMm.intersects(StrokeMath::paddedBoundsMm(s))) {
+            CanvasRenderer::drawStroke(p, s, origin, ppm);
+        }
+    }
+    // Top layer: Pen ink.
+    for (const Stroke& s : m_strokes) {
+        if (s.penType != PenType::Highlighter && pageMm.intersects(StrokeMath::paddedBoundsMm(s))) {
+            CanvasRenderer::drawStroke(p, s, origin, ppm);
+        }
+    }
+    return pm;
+}
+
+QImage Canvas::captureCurrentViewSnapshot(int maxDimPx) {
+    if (isFinitePageMode()) {
+        const int pageIdx = currentVisiblePageIndex();
+        const qreal aspect = m_pageWidthMm / std::max(1.0, m_pageHeightMm);
+        int h = std::max(256, maxDimPx);
+        int w = std::max(256, qRound(h * aspect));
+        if (w > maxDimPx) {
+            w = maxDimPx;
+            h = std::max(256, qRound(w / std::max(0.1, aspect)));
+        }
+        // Render at 1x logical into QImage directly for crisp AI vision input.
+        QImage img(w, h, QImage::Format_RGB32);
+        img.fill(pageBgColorFor(pageIdx));
+        QPainter p(&img);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        const qreal ppm = std::min(w / std::max(1.0, m_pageWidthMm), h / std::max(1.0, m_pageHeightMm));
+        const qreal pageTopMm = pageIdx * pageStrideMm();
+        const QRectF pageMm(0.0, pageTopMm, m_pageWidthMm, m_pageHeightMm);
+        CanvasRenderer::drawPattern(p, m_paperMode, pagePatternFor(pageIdx), QPointF(0.0, 0.0), ppm,
+                                    QRectF(0.3, 0.3, m_pageWidthMm - 0.6, m_pageHeightMm - 0.6),
+                                    m_pageWidthMm, m_pageHeightMm, true, pagePatternColorFor(pageIdx));
+        const QPointF origin(0.0, -pageTopMm * ppm);
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        for (const CanvasImage& ci : m_images) {
+            if (ci.image.isNull()) continue;
+            const qreal d = std::hypot(ci.halfW, ci.halfH);
+            const QRectF aabb(ci.centerMm.x() - d, ci.centerMm.y() - d, d * 2.0, d * 2.0);
+            if (!pageMm.intersects(aabb)) continue;
+            QImage drawImg = ci.image;
+            if (ci.pdfDoc && ci.pdfPage >= 0 && ci.pdfPage < ci.pdfDoc->pageCount()) {
+                const QSize targetPx(std::max(1, qRound(ci.halfW * 2.0 * ppm)),
+                                     std::max(1, qRound(ci.halfH * 2.0 * ppm)));
+                QPdfDocumentRenderOptions opts;
+                opts.setRenderFlags(QPdfDocumentRenderOptions::RenderFlag::Annotations);
+                QImage sharp = PdfRenderUtil::renderPageWhite(*ci.pdfDoc, ci.pdfPage, targetPx, opts);
+                if (!sharp.isNull()) drawImg = std::move(sharp);
+            }
+            p.save();
+            p.translate(origin + ci.centerMm * ppm);
+            p.rotate(ci.angleRad * (180.0 / 3.14159265358979323846));
+            p.drawImage(QRectF(-ci.halfW * ppm, -ci.halfH * ppm, ci.halfW * 2.0 * ppm, ci.halfH * 2.0 * ppm), drawImg);
+            p.restore();
+        }
+        for (const Stroke& s : m_strokes) {
+            if (s.penType == PenType::Highlighter && pageMm.intersects(StrokeMath::paddedBoundsMm(s))) {
+                CanvasRenderer::drawStroke(p, s, origin, ppm);
+            }
+        }
+        for (const Stroke& s : m_strokes) {
+            if (s.penType != PenType::Highlighter && pageMm.intersects(StrokeMath::paddedBoundsMm(s))) {
+                CanvasRenderer::drawStroke(p, s, origin, ppm);
+            }
+        }
+        return img;
+    }
+
+    QImage img = grab().toImage().convertToFormat(QImage::Format_RGB32);
+    if (std::max(img.width(), img.height()) > maxDimPx) {
+        img = img.scaled(maxDimPx, maxDimPx, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    }
+    return img;
+}
+
+QImage Canvas::captureRegionSnapshot(const QRectF& worldRectMm, int maxDimPx) const {
+    if (worldRectMm.isEmpty() || worldRectMm.width() < 0.5 || worldRectMm.height() < 0.5) {
+        return {};
+    }
+
+    const qreal maxMm = std::max(worldRectMm.width(), worldRectMm.height());
+    // Render tiny selections (e.g. a single 25mm equation) at crisp high density,
+    // while keeping large selections bounded by maxDimPx!
+    const qreal desiredPx = std::clamp(maxMm * 14.0, 560.0, static_cast<qreal>(maxDimPx));
+    const qreal ppm = std::clamp(desiredPx / maxMm, 3.0, 26.0);
+
+    const int wPx = std::clamp(qRound(worldRectMm.width() * ppm), 32, maxDimPx);
+    const int hPx = std::clamp(qRound(worldRectMm.height() * ppm), 32, maxDimPx);
+
+    QImage img(wPx, hPx, QImage::Format_RGB32);
+    const QColor bg = isFinitePageMode()
+                          ? pageBgColorFor(pageIndexForY(worldRectMm.center().y()))
+                          : m_paperBgColor;
+    img.fill(bg);
+
+    QPainter p(&img);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    const QPointF origin = -worldRectMm.topLeft() * ppm;
+
+    // 1) Bottom layer: razor-sharp PDF crop tiles & pasted images intersecting the lasso!
+    for (const CanvasImage& ci : m_images) {
+        if (ci.image.isNull()) continue;
+        const qreal d = std::hypot(ci.halfW, ci.halfH);
+        const QRectF aabb(ci.centerMm.x() - d, ci.centerMm.y() - d, d * 2.0, d * 2.0);
+        if (!worldRectMm.intersects(aabb)) continue;
+
+        if (ci.pdfDoc && ci.pdfPage >= 0 && ci.pdfPage < ci.pdfDoc->pageCount() &&
+            std::abs(ci.angleRad) < 1e-3) {
+            // Render ONLY the exact clipped PDF sub-rectangle at full target resolution!
+            const QRectF pageWorld(ci.centerMm.x() - ci.halfW, ci.centerMm.y() - ci.halfH,
+                                   ci.halfW * 2.0, ci.halfH * 2.0);
+            const QRectF interWorld = pageWorld.intersected(worldRectMm);
+            if (!interWorld.isEmpty()) {
+                qreal renderPpm = ppm;
+                const qreal fullMax = std::max(ci.halfW, ci.halfH) * 2.0 * renderPpm;
+                if (fullMax > 22000.0) {
+                    renderPpm *= (22000.0 / fullMax);
+                }
+                const int fullW = std::max(1, qRound(ci.halfW * 2.0 * renderPpm));
+                const int fullH = std::max(1, qRound(ci.halfH * 2.0 * renderPpm));
+                const int rx0 = std::clamp(static_cast<int>(std::floor((interWorld.left() - pageWorld.left()) * renderPpm)), 0, fullW - 1);
+                const int ry0 = std::clamp(static_cast<int>(std::floor((interWorld.top() - pageWorld.top()) * renderPpm)), 0, fullH - 1);
+                const int rx1 = std::clamp(static_cast<int>(std::ceil((interWorld.right() - pageWorld.left()) * renderPpm)), rx0 + 1, fullW);
+                const int ry1 = std::clamp(static_cast<int>(std::ceil((interWorld.bottom() - pageWorld.top()) * renderPpm)), ry0 + 1, fullH);
+                const QRect clipPx(rx0, ry0, rx1 - rx0, ry1 - ry0);
+
+                QPdfDocumentRenderOptions opts;
+                opts.setRenderFlags(QPdfDocumentRenderOptions::RenderFlag::Annotations);
+                opts.setScaledSize(QSize(fullW, fullH));
+                opts.setScaledClipRect(clipPx);
+                QImage tile = PdfRenderUtil::renderPageWhite(*ci.pdfDoc, ci.pdfPage, clipPx.size(), opts);
+                if (!tile.isNull()) {
+                    const QRectF dst(origin.x() + (pageWorld.left() + rx0 / renderPpm) * ppm,
+                                     origin.y() + (pageWorld.top() + ry0 / renderPpm) * ppm,
+                                     (clipPx.width() / renderPpm) * ppm,
+                                     (clipPx.height() / renderPpm) * ppm);
+                    p.drawImage(dst, tile);
+                    continue;
+                }
+            }
+        }
+
+        // Standard raster image or rotated PDF page
+        QImage drawImg = ci.image;
+        if (ci.pdfDoc && ci.pdfPage >= 0 && ci.pdfPage < ci.pdfDoc->pageCount()) {
+            const qreal maxPage = std::max(ci.halfW, ci.halfH) * 2.0 * ppm;
+            const qreal scale = (maxPage > 3200.0) ? (3200.0 / maxPage) : 1.0;
+            const QSize px(std::max(1, qRound(ci.halfW * 2.0 * ppm * scale)),
+                           std::max(1, qRound(ci.halfH * 2.0 * ppm * scale)));
+            QPdfDocumentRenderOptions opts;
+            opts.setRenderFlags(QPdfDocumentRenderOptions::RenderFlag::Annotations);
+            QImage sharp = PdfRenderUtil::renderPageWhite(*ci.pdfDoc, ci.pdfPage, px, opts);
+            if (!sharp.isNull()) drawImg = std::move(sharp);
+        }
+        p.save();
+        p.translate(origin + ci.centerMm * ppm);
+        p.rotate(ci.angleRad * (180.0 / 3.14159265358979323846));
+        p.drawImage(QRectF(-ci.halfW * ppm, -ci.halfH * ppm,
+                           ci.halfW * 2.0 * ppm, ci.halfH * 2.0 * ppm), drawImg);
+        p.restore();
+    }
+
+    // 2) Middle layer: Highlighters / Markers intersecting the region.
+    for (const Stroke& s : m_strokes) {
+        if (s.penType == PenType::Highlighter && worldRectMm.intersects(StrokeMath::paddedBoundsMm(s))) {
+            CanvasRenderer::drawStroke(p, s, origin, ppm);
+        }
+    }
+    // 3) Top layer: Pen ink intersecting the region.
+    for (const Stroke& s : m_strokes) {
+        if (s.penType != PenType::Highlighter && worldRectMm.intersects(StrokeMath::paddedBoundsMm(s))) {
+            CanvasRenderer::drawStroke(p, s, origin, ppm);
+        }
+    }
+    return img;
+}
+
+QImage Canvas::captureSelectionSnapshot(int maxDimPx) const {
+    QRectF targetMm;
+    if (!m_selectedIndices.empty() && !m_selectionBoundsMm.isEmpty()) {
+        targetMm = m_selectionBoundsMm;
+        if (!m_lassoRegionMm.isEmpty()) {
+            targetMm = targetMm.united(m_lassoRegionMm);
+        }
+        targetMm = targetMm.adjusted(-4.0, -4.0, 4.0, 4.0);
+    } else if (!m_lassoRegionMm.isEmpty()) {
+        targetMm = m_lassoRegionMm.adjusted(-2.5, -2.5, 2.5, 2.5);
+    } else if (m_selectedImageIndex >= 0 && m_selectedImageIndex < static_cast<int>(m_images.size())) {
+        const CanvasImage& ci = m_images[static_cast<size_t>(m_selectedImageIndex)];
+        const auto corners = ShapeRecognizer::rectCornersMm(ci.centerMm, ci.halfW, ci.halfH, ci.angleRad);
+        QPolygonF poly;
+        for (const QPointF& c : corners) poly.append(c);
+        targetMm = poly.boundingRect().adjusted(-2.0, -2.0, 2.0, 2.0);
+    }
+    if (targetMm.isEmpty()) {
+        return {};
+    }
+    return captureRegionSnapshot(targetMm, maxDimPx);
 }
 
 void Canvas::insertImage(const QImage& image, const QString& toastLabel) {
@@ -762,22 +1908,25 @@ void Canvas::importPdfAsDocument(std::shared_ptr<QPdfDocument> pdfDoc, int start
     m_pageWidthMm = refPdfW + marginLeftMm + marginRightMm;
     m_pageHeightMm = refPdfH;
     m_paperPattern = (layout == PdfImportLayout::ExactPdf) ? PaperPattern::Blank : pattern;
+    m_pageStyles.clear();
 
-    if (layout == PdfImportLayout::InfiniteCanvas) {
+    const bool useFinitePages = (layout != PdfImportLayout::InfiniteCanvas);
+    if (!useFinitePages) {
         m_paperMode = PaperMode::Infinite;
         m_infiniteLock = InfiniteLock{false, false, false, false};
-    } else if (singlePage) {
+        m_pageCount = 1;
+    } else {
+        // Exact PDF & Side Margin layouts use finite stacked sheets (just like A4):
+        // tight desk boundaries (no endless roaming), Page Manager support, and clean export!
         m_paperMode = PaperMode::Custom;
         m_infiniteLock = InfiniteLock{true, true, true, true};
-    } else {
-        // Multi-page Exact PDF or Side Margin: lock Top, Left & Right so pages stay framed while scrolling down!
-        m_paperMode = PaperMode::Infinite;
-        m_infiniteLock = InfiniteLock{true, false, true, true};
     }
 
     m_images.clear();
     const qreal pdfCenterX = marginLeftMm + refPdfW * 0.5;
+    const qreal strideMm = m_pageHeightMm + kPageGapMm;
     qreal curTopMm = 0.0;
+    int pageSlot = 0;
 
     for (int p = startPage; p <= endPage; ++p) {
         const QSizeF ptSize = pdfDoc->pagePointSize(p);
@@ -799,12 +1948,21 @@ void Canvas::importPdfAsDocument(std::shared_ptr<QPdfDocument> pdfDoc, int start
         }
 
         const qreal aspect = ptSize.width() / std::max(1.0, ptSize.height());
-        const qreal wMm = refPdfW;
-        const qreal hMm = wMm / std::max(0.1, aspect);
+        qreal wMm = refPdfW;
+        qreal hMm = wMm / std::max(0.1, aspect);
+        if (useFinitePages && hMm > m_pageHeightMm) {
+            hMm = m_pageHeightMm;
+            wMm = hMm * aspect;
+        }
 
         CanvasImage ci;
         ci.image = std::move(baseImg);
-        ci.centerMm = QPointF(pdfCenterX, curTopMm + hMm * 0.5);
+        if (useFinitePages) {
+            ci.centerMm = QPointF(pdfCenterX, pageSlot * strideMm + m_pageHeightMm * 0.5);
+        } else {
+            ci.centerMm = QPointF(pdfCenterX, curTopMm + hMm * 0.5);
+            curTopMm += hMm + 6.0;
+        }
         ci.halfW = wMm * 0.5;
         ci.halfH = hMm * 0.5;
         ci.angleRad = 0.0;
@@ -812,8 +1970,13 @@ void Canvas::importPdfAsDocument(std::shared_ptr<QPdfDocument> pdfDoc, int start
         ci.pdfSourcePath = pdfSourcePath;
         ci.pdfPage = p;
         m_images.push_back(std::move(ci));
-        curTopMm += hMm + 6.0;
+        ++pageSlot;
     }
+
+    if (useFinitePages) {
+        m_pageCount = std::max(1, pageSlot);
+    }
+    (void)singlePage;
 
     m_selectedIndices.clear();
     m_selectedImageIndex = -1;
@@ -833,6 +1996,7 @@ void Canvas::importPdfAsDocument(std::shared_ptr<QPdfDocument> pdfDoc, int start
     clampPan();
     resetInkCache();
     emit zoomChanged(m_zoom);
+    emit pageCountChanged(m_pageCount);
     emit paperStyleChanged();
     emit documentModified();
     showToast(QString("Imported %1 PDF page%2")
@@ -942,12 +2106,15 @@ void Canvas::applyPaperStyleEntry(const UndoEntry& entry) {
     m_paperPattern = entry.paperPattern;
     m_pageWidthMm = entry.pageWidthMm;
     m_pageHeightMm = entry.pageHeightMm;
+    m_pageCount = std::max(1, entry.pageCount);
+    m_pageStyles = entry.pageStyles;
     m_infiniteLock = entry.infiniteLock;
     if (modeChanged) {
         resetInkCache();
         clampPan();
     }
     emit paperStyleChanged();
+    emit pageCountChanged(m_pageCount);
     update();
 }
 
@@ -963,6 +2130,7 @@ void Canvas::undo() {
     }
     if (m_isDraggingSelection) endSelectionDrag();
     if (m_isRotatingSelection) endSelectionRotate();
+    if (m_scalingSelectionCorner >= 0) endSelectionScale();
     if (m_editingLineEndpoint >= 0) endLineEndpointEdit();
     if (m_editingRectCorner >= 0) endRectCornerResize();
     if (m_isRotatingRect) endRectRotate();
@@ -1004,9 +2172,33 @@ void Canvas::undo() {
         redoEntry.paperPattern = m_paperPattern;
         redoEntry.pageWidthMm = m_pageWidthMm;
         redoEntry.pageHeightMm = m_pageHeightMm;
+        redoEntry.pageCount = m_pageCount;
+        redoEntry.pageStyles = m_pageStyles;
         redoEntry.infiniteLock = m_infiniteLock;
         m_redoStack.push_back(std::move(redoEntry));
         applyPaperStyleEntry(entry);
+    } else if (entry.kind == UndoEntry::Kind::PageEdit) {
+        UndoEntry redoEntry;
+        redoEntry.kind = UndoEntry::Kind::PageEdit;
+        redoEntry.snapshot = std::move(m_strokes);
+        redoEntry.images = std::move(m_images);
+        for (CanvasImage& ci : redoEntry.images) {
+            ci.hiResTile = QImage();
+            ci.hiResLocalRectMm = QRectF();
+            ci.hiResPpmDpr = 0.0;
+        }
+        redoEntry.pageCount = m_pageCount;
+        redoEntry.pageStyles = m_pageStyles;
+        m_redoStack.push_back(std::move(redoEntry));
+        m_strokes = std::move(entry.snapshot);
+        m_images = std::move(entry.images);
+        m_pageCount = std::max(1, entry.pageCount);
+        m_pageStyles = std::move(entry.pageStyles);
+        clampPan();
+        resetInkCache();
+        emit pageCountChanged(m_pageCount);
+        emit paperStyleChanged();
+        update();
     } else if (entry.kind == UndoEntry::Kind::Images) {
         UndoEntry redoEntry;
         redoEntry.kind = UndoEntry::Kind::Images;
@@ -1031,6 +2223,7 @@ void Canvas::redo() {
     }
     if (m_isDraggingSelection) endSelectionDrag();
     if (m_isRotatingSelection) endSelectionRotate();
+    if (m_scalingSelectionCorner >= 0) endSelectionScale();
     if (m_editingLineEndpoint >= 0) endLineEndpointEdit();
     if (m_editingRectCorner >= 0) endRectCornerResize();
     if (m_isRotatingRect) endRectRotate();
@@ -1064,9 +2257,33 @@ void Canvas::redo() {
         undoEntry.paperPattern = m_paperPattern;
         undoEntry.pageWidthMm = m_pageWidthMm;
         undoEntry.pageHeightMm = m_pageHeightMm;
+        undoEntry.pageCount = m_pageCount;
+        undoEntry.pageStyles = m_pageStyles;
         undoEntry.infiniteLock = m_infiniteLock;
         m_undoStack.push_back(std::move(undoEntry));
         applyPaperStyleEntry(entry);
+    } else if (entry.kind == UndoEntry::Kind::PageEdit) {
+        UndoEntry undoEntry;
+        undoEntry.kind = UndoEntry::Kind::PageEdit;
+        undoEntry.snapshot = std::move(m_strokes);
+        undoEntry.images = std::move(m_images);
+        for (CanvasImage& ci : undoEntry.images) {
+            ci.hiResTile = QImage();
+            ci.hiResLocalRectMm = QRectF();
+            ci.hiResPpmDpr = 0.0;
+        }
+        undoEntry.pageCount = m_pageCount;
+        undoEntry.pageStyles = m_pageStyles;
+        m_undoStack.push_back(std::move(undoEntry));
+        m_strokes = std::move(entry.snapshot);
+        m_images = std::move(entry.images);
+        m_pageCount = std::max(1, entry.pageCount);
+        m_pageStyles = std::move(entry.pageStyles);
+        clampPan();
+        resetInkCache();
+        emit pageCountChanged(m_pageCount);
+        emit paperStyleChanged();
+        update();
     } else if (entry.kind == UndoEntry::Kind::Images) {
         UndoEntry undoEntry;
         undoEntry.kind = UndoEntry::Kind::Images;
@@ -1120,6 +2337,32 @@ qreal Canvas::halfInfiniteMinPanY(qreal ppm) const {
 }
 
 void Canvas::clampPan() {
+    QPointF origin;
+    qreal ppm = 1.0;
+    computeView(origin, ppm);
+
+    if (isFinitePageMode()) {
+        // Tight, comfortable desk margin around A4 / Custom pages so you can zoom & inspect edges
+        // without ever drifting off into endless grey void!
+        constexpr qreal kFiniteDeskMarginMm = 26.0;
+        const qreal halfW = (width() * 0.5) / ppm;
+        const qreal halfH = (height() * 0.5) / ppm;
+        const qreal totalH = m_pageCount * m_pageHeightMm + std::max(0, m_pageCount - 1) * kPageGapMm;
+
+        const qreal minPanX = halfW - (m_pageWidthMm * 0.5 + kFiniteDeskMarginMm);
+        const qreal maxPanX = (m_pageWidthMm * 0.5 + kFiniteDeskMarginMm) - halfW;
+        m_panMm.setX(minPanX <= maxPanX ? std::clamp(m_panMm.x(), minPanX, maxPanX) : 0.0);
+
+        const qreal minPanY = halfH - (m_pageHeightMm * 0.5 + kFiniteDeskMarginMm);
+        const qreal maxPanY = (totalH + kFiniteDeskMarginMm) - m_pageHeightMm * 0.5 - halfH;
+        if (minPanY <= maxPanY) {
+            m_panMm.setY(std::clamp(m_panMm.y(), minPanY, maxPanY));
+        } else {
+            m_panMm.setY((totalH - m_pageHeightMm) * 0.5);
+        }
+        return;
+    }
+
     if (!isInfiniteMode()) {
         return;
     }
@@ -1132,9 +2375,6 @@ void Canvas::clampPan() {
         return;
     }
 
-    QPointF origin;
-    qreal ppm = 1.0;
-    computeView(origin, ppm);
     constexpr qreal kHeadroomMm = 24.0;
 
     // Vertical clamping (Top / Bottom)
@@ -1226,6 +2466,299 @@ void Canvas::resetInkCache() {
     m_inkCacheWorldMm = QRectF();
     m_inkCacheContentMm = QRectF();
     m_inkCacheDirty = true;
+    m_replayCacheDirty = true;
+}
+
+void Canvas::clearReplayCaches() {
+    m_replayBaseCache = QPixmap();
+    m_replayRevealCache = QPixmap();
+    m_replayCacheClipId.clear();
+    m_replayCacheSize = QSize();
+    m_replayCacheDpr = 0.0;
+    m_replayCachePpm = 0.0;
+    m_replayCacheDirty = true;
+    m_replayClipStrokeIndices.clear();
+    m_replayStampedCursor = 0;
+    m_replayRevealWatermarkMs = -1;
+}
+
+void Canvas::ensureReplayCaches(const QPointF& origin, qreal ppm, qreal dpr, const QRectF& visWorld) {
+    const bool needFullRebuild =
+        m_replayCacheDirty ||
+        m_replayBaseCache.isNull() ||
+        m_replayRevealCache.isNull() ||
+        m_replayCacheClipId != m_audioReplayClipId ||
+        m_replayCacheSize != size() ||
+        std::abs(m_replayCacheDpr - dpr) > 1e-4 ||
+        std::abs(m_replayCachePpm - ppm) > 1e-4 ||
+        std::hypot(m_replayCacheOrigin.x() - origin.x(), m_replayCacheOrigin.y() - origin.y()) > 0.05;
+
+    auto strokeEndMs = [](const Stroke& s) -> qint64 {
+        const qint64 sStart = (s.audioStartMs >= 0) ? s.audioStartMs : 0;
+        return (s.audioEndMs >= sStart) ? s.audioEndMs : sStart;
+    };
+
+    if (needFullRebuild) {
+        const int wPx = std::max(1, qRound(width() * dpr));
+        const int hPx = std::max(1, qRound(height() * dpr));
+
+        if (m_replayBaseCache.size() != QSize(wPx, hPx) ||
+            std::abs(m_replayBaseCache.devicePixelRatio() - dpr) > 1e-4) {
+            m_replayBaseCache = QPixmap(wPx, hPx);
+            m_replayBaseCache.setDevicePixelRatio(dpr);
+        }
+        if (m_replayRevealCache.size() != QSize(wPx, hPx) ||
+            std::abs(m_replayRevealCache.devicePixelRatio() - dpr) > 1e-4) {
+            m_replayRevealCache = QPixmap(wPx, hPx);
+            m_replayRevealCache.setDevicePixelRatio(dpr);
+        }
+
+        m_replayBaseCache.fill(Qt::transparent);
+        m_replayRevealCache.fill(Qt::transparent);
+
+        m_replayClipStrokeIndices.clear();
+        m_replayClipStrokeIndices.reserve(m_strokes.size());
+
+        {
+            QPainter p(&m_replayBaseCache);
+            p.setRenderHint(QPainter::Antialiasing, true);
+            CanvasRenderer::applyClipForPaperMode(p, m_paperMode, origin, ppm,
+                                                  m_pageWidthMm, m_pageHeightMm, m_infiniteLock, m_pageCount);
+
+            // Two-pass base layer: ALL Markers underneath, ALL Pen ink on top.
+            // Strokes belonging to the active audio clip render as 16% faint ghosts here,
+            // while non-clip strokes render at 100% opacity once and stay cached!
+            for (int pass = 0; pass < 2; ++pass) {
+                const bool wantHighlighter = (pass == 0);
+                for (size_t i = 0; i < m_strokes.size(); ++i) {
+                    const Stroke& s = m_strokes[i];
+                    const bool isHL = (s.penType == PenType::Highlighter);
+                    if (isHL != wantHighlighter) continue;
+                    if (!visWorld.intersects(StrokeMath::paddedBoundsMm(s))) continue;
+
+                    if (s.audioRecordingId == m_audioReplayClipId) {
+                        m_replayClipStrokeIndices.push_back(i);
+                        p.setOpacity(0.16);
+                        CanvasRenderer::drawStroke(p, s, origin, ppm);
+                        p.setOpacity(1.0);
+                    } else {
+                        CanvasRenderer::drawStroke(p, s, origin, ppm);
+                    }
+                }
+            }
+        }
+
+        // Sort visible clip strokes by completion timestamp so forward playback stamps O(1)!
+        std::sort(m_replayClipStrokeIndices.begin(), m_replayClipStrokeIndices.end(),
+                  [&](size_t a, size_t b) {
+                      const qint64 ea = strokeEndMs(m_strokes[a]);
+                      const qint64 eb = strokeEndMs(m_strokes[b]);
+                      if (ea != eb) return ea < eb;
+                      const bool ha = (m_strokes[a].penType == PenType::Highlighter);
+                      const bool hb = (m_strokes[b].penType == PenType::Highlighter);
+                      if (ha != hb) return ha;
+                      return a < b;
+                  });
+
+        m_replayCacheClipId = m_audioReplayClipId;
+        m_replayCacheSize = size();
+        m_replayCacheDpr = dpr;
+        m_replayCacheOrigin = origin;
+        m_replayCachePpm = ppm;
+        m_replayCacheDirty = false;
+        m_replayStampedCursor = 0;
+        m_replayRevealWatermarkMs = -1;
+    }
+
+    // If the user scrubbed backward, reset the incremental reveal layer cleanly.
+    if (m_audioReplayPosMs < m_replayRevealWatermarkMs) {
+        m_replayRevealCache.fill(Qt::transparent);
+        m_replayStampedCursor = 0;
+    }
+
+    // Incrementally stamp only newly completed strokes into m_replayRevealCache (O(1) per frame!).
+    size_t newlyCompleteEnd = m_replayStampedCursor;
+    while (newlyCompleteEnd < m_replayClipStrokeIndices.size()) {
+        const Stroke& s = m_strokes[m_replayClipStrokeIndices[newlyCompleteEnd]];
+        if (strokeEndMs(s) <= m_audioReplayPosMs) {
+            ++newlyCompleteEnd;
+        } else {
+            break;
+        }
+    }
+
+    if (newlyCompleteEnd > m_replayStampedCursor) {
+        QPainter p(&m_replayRevealCache);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        CanvasRenderer::applyClipForPaperMode(p, m_paperMode, origin, ppm,
+                                              m_pageWidthMm, m_pageHeightMm, m_infiniteLock, m_pageCount);
+        for (size_t k = m_replayStampedCursor; k < newlyCompleteEnd; ++k) {
+            const Stroke& s = m_strokes[m_replayClipStrokeIndices[k]];
+            if (s.penType == PenType::Highlighter) {
+                p.setCompositionMode(QPainter::CompositionMode_DestinationOver);
+            } else {
+                p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+            }
+            CanvasRenderer::drawStroke(p, s, origin, ppm);
+        }
+        m_replayStampedCursor = newlyCompleteEnd;
+    }
+    m_replayRevealWatermarkMs = m_audioReplayPosMs;
+}
+
+QRectF Canvas::audioPinScreenRect(const AudioPin& pin, const QPointF& origin, qreal ppm,
+                                  QRectF* outRemoveBtn) const {
+    const qreal scale = std::clamp(ppm / 3.5, 0.85, 1.25);
+    const qreal h = 30.0 * scale;
+    const QString lbl = pin.label.isEmpty() ? QString("Audio") : pin.label;
+    const qreal w = std::clamp((116.0 + std::min<int>(lbl.size(), 14) * 5.2) * scale,
+                               136.0 * scale, 194.0 * scale);
+    const QPointF centerPx = origin + pin.posMm * ppm;
+    const QRectF pill(centerPx.x() - w * 0.5, centerPx.y() - h * 0.5, w, h);
+    if (outRemoveBtn) {
+        const qreal rmD = 18.0 * scale;
+        *outRemoveBtn = QRectF(pill.right() - rmD - 5.0 * scale,
+                               pill.center().y() - rmD * 0.5, rmD, rmD);
+    }
+    return pill;
+}
+
+int Canvas::hitTestAudioPin(const QPointF& screenPos, bool& hitRemoveBtn) const {
+    hitRemoveBtn = false;
+    if (m_audioPins.empty()) {
+        return -1;
+    }
+    QPointF origin;
+    qreal ppm = 1.0;
+    computeView(origin, ppm);
+    for (int i = static_cast<int>(m_audioPins.size()) - 1; i >= 0; --i) {
+        QRectF rmRect;
+        const QRectF pill = audioPinScreenRect(m_audioPins[static_cast<size_t>(i)], origin, ppm, &rmRect);
+        if (rmRect.adjusted(-4.0, -4.0, 4.0, 4.0).contains(screenPos)) {
+            hitRemoveBtn = true;
+            return i;
+        }
+        if (pill.adjusted(-4.0, -4.0, 4.0, 4.0).contains(screenPos)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void Canvas::drawAudioPins(QPainter& painter, const QPointF& origin, qreal ppm) const {
+    if (m_audioPins.empty()) {
+        return;
+    }
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing, true);
+
+    const qreal scale = std::clamp(ppm / 3.5, 0.85, 1.25);
+    const QRectF viewRect(-40.0, -40.0, width() + 80.0, height() + 80.0);
+
+    for (int i = 0; i < static_cast<int>(m_audioPins.size()); ++i) {
+        const AudioPin& pin = m_audioPins[static_cast<size_t>(i)];
+        QRectF rmRect;
+        const QRectF pill = audioPinScreenRect(pin, origin, ppm, &rmRect);
+        if (!viewRect.intersects(pill)) {
+            continue;
+        }
+
+        const bool isActive = m_audioReplayActive && (m_audioReplayClipId == pin.clipId);
+        const bool isPlaying = isActive && m_audioReplayPlaying;
+        const bool isDragging = (m_draggingAudioPinIndex == i && m_audioPinMoved);
+        const qreal radius = pill.height() * 0.5;
+
+        // Soft floating drop shadow.
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(15, 23, 42, isDragging ? 42 : 24));
+        painter.drawRoundedRect(pill.translated(0.0, isDragging ? 3.5 : 2.0), radius, radius);
+
+        // Main frosted sticker capsule.
+        painter.setBrush(isActive ? QColor(239, 246, 255, 248) : QColor(255, 255, 255, 244));
+        painter.setPen(QPen(isActive ? QColor("#2563EB") : QColor("#CBD5E1"),
+                            isActive ? 1.8 : 1.15));
+        painter.drawRoundedRect(pill, radius, radius);
+
+        // Circular Play / Pause button on the left.
+        const qreal btnD = 22.0 * scale;
+        const QRectF playCircle(pill.left() + 4.0 * scale,
+                                pill.center().y() - btnD * 0.5, btnD, btnD);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(isPlaying ? QColor("#1D4ED8") : QColor("#2563EB"));
+        painter.drawEllipse(playCircle);
+
+        const QPointF pc = playCircle.center();
+        painter.setBrush(Qt::white);
+        if (isPlaying) {
+            const qreal bw = 2.2 * scale;
+            const qreal bh = 7.6 * scale;
+            const qreal gap = 1.6 * scale;
+            painter.drawRoundedRect(QRectF(pc.x() - gap - bw, pc.y() - bh * 0.5, bw, bh), 1.0, 1.0);
+            painter.drawRoundedRect(QRectF(pc.x() + gap, pc.y() - bh * 0.5, bw, bh), 1.0, 1.0);
+        } else {
+            QPolygonF tri;
+            tri << QPointF(pc.x() - 2.6 * scale, pc.y() - 4.4 * scale)
+                << QPointF(pc.x() - 2.6 * scale, pc.y() + 4.4 * scale)
+                << QPointF(pc.x() + 4.4 * scale, pc.y());
+            painter.drawPolygon(tri);
+        }
+
+        // Crisp 4-bar mini waveform icon.
+        const qreal wfX = playCircle.right() + 6.0 * scale;
+        const qreal wfHeights[4] = {4.5, 9.5, 6.5, 11.0};
+        painter.setPen(QPen(isActive ? QColor("#3B82F6") : QColor("#94A3B8"),
+                            1.6 * scale, Qt::SolidLine, Qt::RoundCap));
+        for (int b = 0; b < 4; ++b) {
+            const qreal bx = wfX + b * 3.1 * scale;
+            const qreal hh = wfHeights[b] * 0.5 * scale;
+            painter.drawLine(QPointF(bx, pill.center().y() - hh),
+                             QPointF(bx, pill.center().y() + hh));
+        }
+
+        // Sticker title + formatted duration.
+        const qreal textLeft = wfX + 14.0 * scale;
+        const qreal textRight = rmRect.left() - 4.0 * scale;
+        if (textRight > textLeft + 14.0) {
+            QFont titleFont = painter.font();
+            titleFont.setPixelSize(std::max(9, qRound(10.5 * scale)));
+            titleFont.setBold(true);
+            painter.setFont(titleFont);
+            const QFontMetricsF fm(titleFont);
+
+            const qint64 secs = std::max<qint64>(0, pin.durationMs / 1000);
+            const QString durText = QString("%1:%2").arg(secs / 60).arg(secs % 60, 2, 10, QChar('0'));
+            const qreal durW = (pin.durationMs > 0) ? (fm.horizontalAdvance(durText) + 4.0 * scale) : 0.0;
+
+            const qreal lblW = std::max(10.0, textRight - textLeft - durW);
+            const QString elided = fm.elidedText(pin.label.isEmpty() ? QString("Audio") : pin.label,
+                                                 Qt::ElideRight, lblW);
+            painter.setPen(isActive ? QColor("#1E3A8A") : QColor("#0F172A"));
+            painter.drawText(QRectF(textLeft, pill.top(), lblW, pill.height()),
+                             Qt::AlignVCenter | Qt::AlignLeft, elided);
+
+            if (pin.durationMs > 0 && durW > 0.0) {
+                QFont durFont = titleFont;
+                durFont.setBold(false);
+                durFont.setPixelSize(std::max(8, qRound(9.5 * scale)));
+                painter.setFont(durFont);
+                painter.setPen(QColor("#64748B"));
+                painter.drawText(QRectF(textRight - durW, pill.top(), durW, pill.height()),
+                                 Qt::AlignVCenter | Qt::AlignRight, durText);
+            }
+        }
+
+        // Subtle circular '×' button to unstick from page (audio recording itself stays intact!).
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(226, 232, 240, 175));
+        painter.drawEllipse(rmRect);
+        const QPointF rc = rmRect.center();
+        const qreal cr = 3.1 * scale;
+        painter.setPen(QPen(QColor("#64748B"), 1.35 * scale, Qt::SolidLine, Qt::RoundCap));
+        painter.drawLine(QPointF(rc.x() - cr, rc.y() - cr), QPointF(rc.x() + cr, rc.y() + cr));
+        painter.drawLine(QPointF(rc.x() + cr, rc.y() - cr), QPointF(rc.x() - cr, rc.y() + cr));
+    }
+
+    painter.restore();
 }
 
 void Canvas::rebuildInkCache(const QPointF& origin, qreal ppm) {
@@ -1308,7 +2841,7 @@ void Canvas::rebuildInkCache(const QPointF& origin, qreal ppm) {
     QPainter painter(&m_inkCache);
     painter.setRenderHint(QPainter::Antialiasing, true);
     CanvasRenderer::applyClipForPaperMode(painter, m_paperMode, cacheOrigin, ppm,
-                                          m_pageWidthMm, m_pageHeightMm, m_infiniteLock);
+                                          m_pageWidthMm, m_pageHeightMm, m_infiniteLock, m_pageCount);
 
     // Two-pass layering: ALL Markers strictly on the bottom layer, ALL Pen ink crisp on top!
     for (const Stroke& stroke : m_strokes) {
@@ -1333,6 +2866,7 @@ void Canvas::rebuildInkCache(const QPointF& origin, qreal ppm) {
 }
 
 void Canvas::stampStrokeToCache(const Stroke& stroke) {
+    m_replayCacheDirty = true;
     const QRectF bounds = StrokeMath::paddedBoundsMm(stroke);
     if (m_inkCacheDirty || m_isNavigating || m_inkCache.isNull() ||
         !m_inkCacheWorldMm.contains(bounds)) {
@@ -1344,7 +2878,7 @@ void Canvas::stampStrokeToCache(const Stroke& stroke) {
     QPainter painter(&m_inkCache);
     painter.setRenderHint(QPainter::Antialiasing, true);
     CanvasRenderer::applyClipForPaperMode(painter, m_paperMode, cacheOrigin, m_inkCachePpm,
-                                          m_pageWidthMm, m_pageHeightMm, m_infiniteLock);
+                                          m_pageWidthMm, m_pageHeightMm, m_infiniteLock, m_pageCount);
     // Markers paint BEHIND existing opaque pen ink via DestinationOver -> 100% O(1),
     // leaving pen saturation & opacity completely untouched!
     if (stroke.penType == PenType::Highlighter) {
@@ -1357,6 +2891,7 @@ void Canvas::stampStrokeToCache(const Stroke& stroke) {
 }
 
 void Canvas::eraseRegionFromCache(const QRectF& erasedWorldMm) {
+    m_replayCacheDirty = true;
     if (m_inkCacheDirty || m_isNavigating || m_inkCache.isNull() ||
         !m_inkCacheWorldMm.contains(erasedWorldMm)) {
         m_inkCacheDirty = true;
@@ -1371,7 +2906,7 @@ void Canvas::eraseRegionFromCache(const QRectF& erasedWorldMm) {
     QPainter painter(&m_inkCache);
     painter.setRenderHint(QPainter::Antialiasing, true);
     CanvasRenderer::applyClipForPaperMode(painter, m_paperMode, cacheOrigin, m_inkCachePpm,
-                                          m_pageWidthMm, m_pageHeightMm, m_infiniteLock);
+                                          m_pageWidthMm, m_pageHeightMm, m_infiniteLock, m_pageCount);
     painter.setClipRect(clipPx, Qt::IntersectClip);
 
     painter.setCompositionMode(QPainter::CompositionMode_Clear);
@@ -1407,7 +2942,8 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
 
     CanvasRenderer::drawPaperBackground(painter, rect(), m_paperMode, m_paperPattern,
                                         origin, ppm, m_zoom, m_pageWidthMm, m_pageHeightMm,
-                                        homeWorldPoint(), m_paperBgColor, m_patternColor);
+                                        homeWorldPoint(), m_paperBgColor, m_patternColor,
+                                        m_pageCount, m_pageStyles);
 
     const QRectF visWorld = visibleWorldRect(origin, ppm);
     const qreal dpr = devicePixelRatioF();
@@ -1422,18 +2958,21 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
         m_inkCacheDirty || (m_inkCache.isNull() && !m_inkCacheContentMm.isEmpty()) ||
         dprChanged || escapedCache || extremeZoomChange || (!m_isNavigating && sharpZoomMismatch);
 
-    if (needRebuild && !m_strokes.empty()) {
-        rebuildInkCache(origin, ppm);
-    } else if (m_inkCacheDirty && m_strokes.empty()) {
-        resetInkCache();
-        m_inkCacheDirty = false;
+    const bool replayMode = !m_strokes.empty() && m_audioReplayActive && !m_audioReplayClipId.isEmpty();
+    if (!replayMode) {
+        if (needRebuild && !m_strokes.empty()) {
+            rebuildInkCache(origin, ppm);
+        } else if (m_inkCacheDirty && m_strokes.empty()) {
+            resetInkCache();
+            m_inkCacheDirty = false;
+        }
     }
 
     // Bottom-most layer: pasted images & PDF pages (always underneath Marker & Pen ink!).
     if (!m_images.empty()) {
         painter.save();
         CanvasRenderer::applyClipForPaperMode(painter, m_paperMode, origin, ppm,
-                                              m_pageWidthMm, m_pageHeightMm, m_infiniteLock);
+                                              m_pageWidthMm, m_pageHeightMm, m_infiniteLock, m_pageCount);
         painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
         for (CanvasImage& ci : m_images) {
             const qreal diag = std::hypot(ci.halfW, ci.halfH);
@@ -1480,17 +3019,81 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
     if (m_isDrawing && m_activeStroke.penType == PenType::Highlighter) {
         painter.save();
         CanvasRenderer::applyClipForPaperMode(painter, m_paperMode, origin, ppm,
-                                              m_pageWidthMm, m_pageHeightMm, m_infiniteLock);
+                                              m_pageWidthMm, m_pageHeightMm, m_infiniteLock, m_pageCount);
         CanvasRenderer::drawStroke(painter, m_activeStroke, origin, ppm);
         painter.restore();
     }
 
-    if (!m_strokes.empty() && !m_inkCache.isNull() && !m_inkCacheContentMm.isEmpty()) {
+    if (replayMode) {
+        // 60 FPS Cached Synchronized Audio Ink Replay:
+        //   1. m_replayBaseCache holds non-clip strokes (100%) + clip ghost strokes (16%).
+        //   2. m_replayRevealCache incrementally stamps completed clip strokes at 100% in O(1).
+        //   3. Only the single stroke currently being written is rendered live with tip interpolation!
+        ensureReplayCaches(origin, ppm, dpr, visWorld);
+
+        painter.save();
+        painter.setRenderHint(QPainter::Antialiasing, false);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
+        painter.drawPixmap(QPointF(0.0, 0.0), m_replayBaseCache);
+        painter.drawPixmap(QPointF(0.0, 0.0), m_replayRevealCache);
+        painter.restore();
+
+        // Draw only the currently active stroke(s) spanning m_audioReplayPosMs.
+        painter.save();
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        CanvasRenderer::applyClipForPaperMode(painter, m_paperMode, origin, ppm,
+                                              m_pageWidthMm, m_pageHeightMm, m_infiniteLock, m_pageCount);
+
+        for (size_t k = m_replayStampedCursor; k < m_replayClipStrokeIndices.size(); ++k) {
+            const Stroke& s = m_strokes[m_replayClipStrokeIndices[k]];
+            const qint64 sStart = (s.audioStartMs >= 0) ? s.audioStartMs : 0;
+            const qint64 sEnd = (s.audioEndMs >= sStart) ? s.audioEndMs : sStart;
+            if (m_audioReplayPosMs < sStart || s.points.empty()) {
+                continue;
+            }
+
+            Stroke partial = s;
+            partial.points.clear();
+            const size_t nPts = s.points.size();
+            partial.points.reserve(nPts);
+            for (size_t i = 0; i < nPts; ++i) {
+                const qint64 t = (s.points[i].audioTimeMs >= 0)
+                                     ? s.points[i].audioTimeMs
+                                     : (nPts > 1 ? sStart + ((sEnd - sStart) * static_cast<qint64>(i)) /
+                                                                static_cast<qint64>(nPts - 1)
+                                                 : sStart);
+                if (t <= m_audioReplayPosMs) {
+                    partial.points.push_back(s.points[i]);
+                } else {
+                    if (i > 0) {
+                        const qint64 tPrev = (s.points[i - 1].audioTimeMs >= 0)
+                                                 ? s.points[i - 1].audioTimeMs
+                                                 : (nPts > 1 ? sStart + ((sEnd - sStart) * static_cast<qint64>(i - 1)) /
+                                                                            static_cast<qint64>(nPts - 1)
+                                                             : sStart);
+                        const qreal span = static_cast<qreal>(std::max<qint64>(1, t - tPrev));
+                        const qreal frac = std::clamp((m_audioReplayPosMs - tPrev) / span, 0.0, 1.0);
+                        StrokePoint tip;
+                        tip.pos = s.points[i - 1].pos + (s.points[i].pos - s.points[i - 1].pos) * frac;
+                        tip.pressure = s.points[i - 1].pressure +
+                                       (s.points[i].pressure - s.points[i - 1].pressure) * frac;
+                        tip.audioTimeMs = m_audioReplayPosMs;
+                        partial.points.push_back(tip);
+                    }
+                    break;
+                }
+            }
+            if (!partial.points.empty()) {
+                CanvasRenderer::drawStroke(painter, partial, origin, ppm);
+            }
+        }
+        painter.restore();
+    } else if (!m_strokes.empty() && !m_inkCache.isNull() && !m_inkCacheContentMm.isEmpty()) {
         const QRectF blitWorld = m_inkCacheContentMm.intersected(visWorld).intersected(m_inkCacheWorldMm);
         if (!blitWorld.isEmpty()) {
             painter.save();
             CanvasRenderer::applyClipForPaperMode(painter, m_paperMode, origin, ppm,
-                                                  m_pageWidthMm, m_pageHeightMm, m_infiniteLock);
+                                                  m_pageWidthMm, m_pageHeightMm, m_infiniteLock, m_pageCount);
             const bool isUnscaled = std::abs(ppm - m_inkCachePpm) / std::max(1e-6, m_inkCachePpm) < 1e-4;
             painter.setRenderHint(QPainter::Antialiasing, false);
             if (isUnscaled) {
@@ -1535,10 +3138,13 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
     if (m_isDrawing && m_activeStroke.penType != PenType::Highlighter) {
         painter.save();
         CanvasRenderer::applyClipForPaperMode(painter, m_paperMode, origin, ppm,
-                                              m_pageWidthMm, m_pageHeightMm, m_infiniteLock);
+                                              m_pageWidthMm, m_pageHeightMm, m_infiniteLock, m_pageCount);
         CanvasRenderer::drawStroke(painter, m_activeStroke, origin, ppm);
         painter.restore();
     }
+
+    // Movable Audio Stickers stuck onto the canvas next to handwritten sections.
+    drawAudioPins(painter, origin, ppm);
 
     // Live angle badge & pivot dot while adjusting a hold-snapped straight line or rectangle.
     if (m_isDrawing && (m_isLineSnapped || m_isRectSnapped) && m_activeStroke.points.size() >= 2) {
@@ -1571,8 +3177,8 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
 
         // Live angle pill next to the moving tip.
         const QString angleText = m_snapLineAxisLocked
-                                      ? QString("%1°").arg(qRound(m_snapLineAngleDeg))
-                                      : QString("%1°").arg(m_snapLineAngleDeg, 0, 'f', 1);
+                                      ? QString("%1Â°").arg(qRound(m_snapLineAngleDeg))
+                                      : QString("%1Â°").arg(m_snapLineAngleDeg, 0, 'f', 1);
         constexpr qreal bw = 62.0;
         constexpr qreal bh = 26.0;
         qreal bx = endPx.x() + 14.0;
@@ -1593,7 +3199,7 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
     if (!m_draggingStrokes.empty()) {
         painter.save();
         CanvasRenderer::applyClipForPaperMode(painter, m_paperMode, origin, ppm,
-                                              m_pageWidthMm, m_pageHeightMm, m_infiniteLock);
+                                              m_pageWidthMm, m_pageHeightMm, m_infiniteLock, m_pageCount);
         for (const Stroke& stroke : m_draggingStrokes) {
             if (stroke.penType == PenType::Highlighter) {
                 CanvasRenderer::drawStroke(painter, stroke, origin, ppm);
@@ -1619,7 +3225,7 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
     }
 
     if (const Stroke* selLine = singleSelectedLine()) {
-        // Straight-line selection: NO dashed box — show two crisp draggable endpoint handles!
+        // Straight-line selection: NO dashed box â€” show two crisp draggable endpoint handles!
         const QPointF p0 = origin + selLine->points[0].pos * ppm;
         const QPointF p1 = origin + selLine->points[1].pos * ppm;
 
@@ -1637,8 +3243,8 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
         if (m_editingLineEndpoint >= 0) {
             const QPointF endPx = ptsScreen[m_editingLineEndpoint];
             const QString angleText = m_snapLineAxisLocked
-                                          ? QString("%1°").arg(qRound(m_snapLineAngleDeg))
-                                          : QString("%1°").arg(m_snapLineAngleDeg, 0, 'f', 1);
+                                          ? QString("%1Â°").arg(qRound(m_snapLineAngleDeg))
+                                          : QString("%1Â°").arg(m_snapLineAngleDeg, 0, 'f', 1);
             constexpr qreal bw = 62.0;
             constexpr qreal bh = 26.0;
             qreal bx = endPx.x() + 16.0;
@@ -1724,7 +3330,7 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
 
         const QString tagText =
             m_isRotatingRect
-                ? QString("ROTATE %1°").arg(qRound(m_snapLineAngleDeg))
+                ? QString("ROTATE %1Â°").arg(qRound(m_snapLineAngleDeg))
                 : (isEll && m_editingRectCorner >= 0 &&
                            std::abs(selShape->shapeHalfW - selShape->shapeHalfH) < 0.05
                        ? QString("CIRCLE")
@@ -1789,7 +3395,7 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
 
         const QString tagText =
             m_isRotatingImage
-                ? QString("ROTATE %1°").arg(qRound(m_snapLineAngleDeg))
+                ? QString("ROTATE %1Â°").arg(qRound(m_snapLineAngleDeg))
                 : QString("MOVE / RESIZE");
         const QRectF tag(16.0, 62.0, 140.0, 26.0);
         painter.setPen(Qt::NoPen);
@@ -1827,16 +3433,46 @@ void Canvas::paintEvent(QPaintEvent* /*event*/) {
             handlePos + QPointF(1.2, -2.5),
         });
 
+        // 4 crisp corner handles for proportional scaling (keeps exact aspect ratio!).
+        const QPointF boxCorners[4] = {
+            paddedBox.topLeft(),
+            paddedBox.topRight(),
+            paddedBox.bottomRight(),
+            paddedBox.bottomLeft()
+        };
+        for (int idx = 0; idx < 4; ++idx) {
+            const bool active = (m_scalingSelectionCorner == idx);
+            painter.setPen(QPen(QColor("#2563EB"), 2.0));
+            painter.setBrush(active ? QColor("#2563EB") : QColor("#FFFFFF"));
+            painter.drawEllipse(boxCorners[idx], active ? 9.0 : 7.5, active ? 9.0 : 7.5);
+        }
+
         const QString tagText =
             m_isRotatingSelection
                 ? QString("ROTATE %1°").arg(qRound(m_rotateCurrentAngleDeg))
-                : QString("DRAG OR ROTATE");
-        const QRectF tag(16.0, 62.0, 138.0, 26.0);
+                : (m_scalingSelectionCorner >= 0
+                       ? QString("RESIZE %1%").arg(qRound(m_scaleCurrentFactor * 100.0))
+                       : QString("DRAG / RESIZE / ROTATE"));
+        const QRectF tag(16.0, 62.0, 168.0, 26.0);
         painter.setPen(Qt::NoPen);
         painter.setBrush(QColor(37, 99, 235, 210));
         painter.drawRoundedRect(tag, 13.0, 13.0);
         painter.setPen(Qt::white);
         painter.drawText(tag, Qt::AlignCenter, tagText);
+    } else if (!m_lassoRegionMm.isEmpty()) {
+        const QRectF boxScreen(origin + m_lassoRegionMm.topLeft() * ppm,
+                               QSizeF(m_lassoRegionMm.width() * ppm,
+                                      m_lassoRegionMm.height() * ppm));
+        painter.setPen(QPen(QColor("#7C3AED"), 1.8, Qt::DashLine));
+        painter.setBrush(QColor(124, 58, 237, 22));
+        painter.drawRoundedRect(boxScreen, 6.0, 6.0);
+
+        const QRectF tag(16.0, 62.0, 128.0, 26.0);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(124, 58, 237, 215));
+        painter.drawRoundedRect(tag, 13.0, 13.0);
+        painter.setPen(Qt::white);
+        painter.drawText(tag, Qt::AlignCenter, "REGION SELECTED");
     }
     notifySelectionUi(origin, ppm);
 
@@ -2010,6 +3646,14 @@ void Canvas::beginStroke(const QPointF& worldPos, qreal pressure) {
     m_holdSnapTimer.stop();
 
     m_activeStroke = Stroke{};
+    qint64 recTimeMs = -1;
+    if (!m_activeAudioRecId.isEmpty() && m_audioRecClockFn) {
+        recTimeMs = std::max<qint64>(0, m_audioRecClockFn());
+        m_activeStroke.audioRecordingId = m_activeAudioRecId;
+        m_activeStroke.audioStartMs = recTimeMs;
+        m_activeStroke.audioEndMs = recTimeMs;
+    }
+
     if (m_toolMode == ToolMode::Marker) {
         m_activeStroke.color = m_markerColor;
         m_activeStroke.baseWidth = m_markerWidthMm;
@@ -2017,9 +3661,9 @@ void Canvas::beginStroke(const QPointF& worldPos, qreal pressure) {
         m_activeStroke.pressureSensitivity = 0.0;
         m_activeStroke.markerShape = m_markerShape;
         m_activeStroke.lineStyle = LineStyle::Solid;
-        m_activeStroke.points.push_back(StrokePoint{worldPos, 0.5});
+        m_activeStroke.points.push_back(StrokePoint{worldPos, 0.5, recTimeMs});
         if (m_markerMode == MarkerMode::Vectorial) {
-            m_activeStroke.points.push_back(StrokePoint{worldPos, 0.5});
+            m_activeStroke.points.push_back(StrokePoint{worldPos, 0.5, recTimeMs});
         }
     } else {
         m_activeStroke.color = m_penColor;
@@ -2027,7 +3671,7 @@ void Canvas::beginStroke(const QPointF& worldPos, qreal pressure) {
         m_activeStroke.penType = m_penType;
         m_activeStroke.pressureSensitivity = m_pressureSensitivity;
         m_activeStroke.lineStyle = m_penLineStyle;
-        m_activeStroke.points.push_back(StrokePoint{worldPos, clampedP});
+        m_activeStroke.points.push_back(StrokePoint{worldPos, clampedP, recTimeMs});
     }
     StrokeMath::expandBounds(m_activeStroke.boundsMm, worldPos, true);
     m_isDrawing = true;
@@ -2246,7 +3890,12 @@ void Canvas::continueStroke(const QPointF& worldPos, qreal pressure) {
             return;
         }
     }
-    m_activeStroke.points.push_back(StrokePoint{m_filteredStrokePos, m_filteredPressure});
+    qint64 recTimeMs = -1;
+    if (!m_activeStroke.audioRecordingId.isEmpty() && m_audioRecClockFn) {
+        recTimeMs = std::max<qint64>(m_activeStroke.audioStartMs, m_audioRecClockFn());
+        m_activeStroke.audioEndMs = recTimeMs;
+    }
+    m_activeStroke.points.push_back(StrokePoint{m_filteredStrokePos, m_filteredPressure, recTimeMs});
     StrokeMath::expandBounds(m_activeStroke.boundsMm, m_filteredStrokePos, false);
     update();
 }
@@ -2271,9 +3920,37 @@ void Canvas::endStroke() {
         }
     }
     if (!m_activeStroke.points.empty()) {
+        // Finalize audio timestamps cleanly (including hold-snapped shapes & vectorial markers!).
+        if (!m_activeStroke.audioRecordingId.isEmpty()) {
+            const qint64 endMs = m_audioRecClockFn
+                                     ? std::max<qint64>(m_activeStroke.audioStartMs, m_audioRecClockFn())
+                                     : std::max<qint64>(m_activeStroke.audioStartMs, m_activeStroke.audioEndMs);
+            m_activeStroke.audioEndMs = std::max(m_activeStroke.audioStartMs, endMs);
+            bool anyMissing = false;
+            for (const StrokePoint& pt : m_activeStroke.points) {
+                if (pt.audioTimeMs < 0) {
+                    anyMissing = true;
+                    break;
+                }
+            }
+            if (anyMissing) {
+                const size_t n = m_activeStroke.points.size();
+                for (size_t i = 0; i < n; ++i) {
+                    m_activeStroke.points[i].audioTimeMs =
+                        (n > 1)
+                            ? m_activeStroke.audioStartMs +
+                                  ((m_activeStroke.audioEndMs - m_activeStroke.audioStartMs) *
+                                   static_cast<qint64>(i)) /
+                                      static_cast<qint64>(n - 1)
+                            : m_activeStroke.audioStartMs;
+                }
+            }
+        }
+        const QRectF touchedMm = StrokeMath::paddedBoundsMm(m_activeStroke);
         pushAddStrokeUndo();
         stampStrokeToCache(m_activeStroke);
         m_strokes.push_back(std::move(m_activeStroke));
+        maybeAutoAppendPage(touchedMm);
     }
     m_activeStroke = Stroke{};
     m_isDrawing = false;
@@ -2548,6 +4225,7 @@ void Canvas::recomputeSelectionBounds() {
 void Canvas::clearSelection() {
     m_selectedIndices.clear();
     m_selectionBoundsMm = QRectF();
+    m_lassoRegionMm = QRectF();
     m_selectedImageIndex = -1;
     m_showPasteBarAtAnchor = false;
     update();
@@ -2604,6 +4282,37 @@ void Canvas::deleteSelection() {
     update();
 }
 
+void Canvas::setSelectionStyle(const QColor& color, qreal widthMm, bool applyColor, bool applyWidth) {
+    if (m_selectedIndices.empty() || (!applyColor && !applyWidth)) {
+        return;
+    }
+    if (applyColor && !color.isValid()) {
+        applyColor = false;
+    }
+    if (!applyColor && !applyWidth) {
+        return;
+    }
+
+    pushUndoSnapshot(m_strokes);
+    const qreal clampedW = std::clamp(widthMm, 0.15, 12.0);
+    for (size_t idx : m_selectedIndices) {
+        if (idx >= m_strokes.size()) continue;
+        Stroke& s = m_strokes[idx];
+        if (applyColor) {
+            s.color = color;
+        }
+        if (applyWidth) {
+            s.baseWidth = clampedW;
+            StrokeMath::recomputeBounds(s);
+        }
+    }
+    recomputeSelectionBounds();
+    resetInkCache();
+    showToast(applyColor && applyWidth ? "Color & size updated"
+                                       : (applyColor ? "Color updated" : "Size updated"));
+    update();
+}
+
 QPointF Canvas::rotationHandleScreenPos(const QPointF& origin, qreal ppm) const {
     const QRectF boxScreen(origin + m_selectionBoundsMm.topLeft() * ppm,
                            QSizeF(m_selectionBoundsMm.width() * ppm,
@@ -2615,15 +4324,18 @@ void Canvas::notifySelectionUi(const QPointF& origin, qreal ppm) {
     const bool hasStrokeSel = !m_selectedIndices.empty() && !m_selectionBoundsMm.isEmpty();
     const bool hasImgSel = (m_selectedImageIndex >= 0 &&
                             m_selectedImageIndex < static_cast<int>(m_images.size()));
+    const bool hasRegionSel = !hasStrokeSel && !hasImgSel && !m_lassoRegionMm.isEmpty();
     const bool activeTransform = m_isDraggingSelection || m_isRotatingSelection ||
+                                 m_scalingSelectionCorner >= 0 ||
                                  m_editingLineEndpoint >= 0 || m_editingRectCorner >= 0 ||
                                  m_isRotatingRect || m_isDraggingImage ||
                                  m_editingImageCorner >= 0 || m_isRotatingImage;
     const bool hasSelection = (hasStrokeSel || hasImgSel) && !activeTransform;
+    const bool canAskAi = (hasStrokeSel || hasImgSel || hasRegionSel) && !activeTransform && !m_isSelectingLasso;
     const bool hasClip = !m_clipboardStrokes.empty() || !m_clipboardImage.isNull();
-    const bool showPasteOnly = !hasSelection && m_showPasteBarAtAnchor && hasClip &&
+    const bool showPasteOnly = !hasSelection && !hasRegionSel && m_showPasteBarAtAnchor && hasClip &&
                                !m_isSelectingLasso && !activeTransform;
-    const bool showBar = hasSelection || showPasteOnly;
+    const bool showBar = hasSelection || canAskAi || showPasteOnly;
 
     QRect screenRect;
     if (hasStrokeSel && !activeTransform) {
@@ -2640,6 +4352,11 @@ void Canvas::notifySelectionUi(const QPointF& origin, qreal ppm) {
             polyScreen.append(origin + cMm * ppm);
         }
         screenRect = polyScreen.boundingRect().adjusted(-6.0, -6.0, 6.0, 6.0).toAlignedRect();
+    } else if (hasRegionSel && !activeTransform) {
+        const QRectF boxScreen(origin + m_lassoRegionMm.topLeft() * ppm,
+                               QSizeF(m_lassoRegionMm.width() * ppm,
+                                      m_lassoRegionMm.height() * ppm));
+        screenRect = boxScreen.adjusted(-4.0, -4.0, 4.0, 4.0).toAlignedRect();
     } else if (showPasteOnly) {
         const QPoint pt = (origin + m_pasteAnchorWorldMm * ppm).toPoint();
         screenRect = QRect(pt.x(), pt.y(), 1, 1);
@@ -2649,13 +4366,15 @@ void Canvas::notifySelectionUi(const QPointF& origin, qreal ppm) {
         (showBar && screenRect != m_lastSelScreenRect) ||
         hasSelection != m_lastSelHasSelection ||
         hasStrokeSel != m_lastSelHasStrokes ||
-        hasClip != m_lastSelHasClipboard) {
+        hasClip != m_lastSelHasClipboard ||
+        canAskAi != m_lastSelCanAskAi) {
         m_lastSelBarVisible = showBar;
         m_lastSelScreenRect = screenRect;
         m_lastSelHasSelection = hasSelection;
         m_lastSelHasStrokes = hasStrokeSel;
         m_lastSelHasClipboard = hasClip;
-        emit selectionUiChanged(showBar, screenRect, hasSelection, hasStrokeSel, hasClip);
+        m_lastSelCanAskAi = canAskAi;
+        emit selectionUiChanged(showBar, screenRect, hasSelection, hasStrokeSel, hasClip, canAskAi);
     }
 }
 
@@ -3203,6 +4922,22 @@ void Canvas::beginLassoSelect(const QPointF& worldPos) {
             beginSelectionRotate(worldPos);
             return;
         }
+        const QRectF boxScreen(origin + m_selectionBoundsMm.topLeft() * ppm,
+                               QSizeF(m_selectionBoundsMm.width() * ppm,
+                                      m_selectionBoundsMm.height() * ppm));
+        const QRectF paddedBox = boxScreen.adjusted(-6.0, -6.0, 6.0, 6.0);
+        const QPointF boxCorners[4] = {
+            paddedBox.topLeft(),
+            paddedBox.topRight(),
+            paddedBox.bottomRight(),
+            paddedBox.bottomLeft()
+        };
+        for (int i = 0; i < 4; ++i) {
+            if (std::hypot(screenPos.x() - boxCorners[i].x(), screenPos.y() - boxCorners[i].y()) <= 20.0) {
+                beginSelectionScale(i, worldPos);
+                return;
+            }
+        }
         if (m_selectionBoundsMm.adjusted(-3.0, -3.0, 3.0, 3.0).contains(worldPos)) {
             beginSelectionDrag(worldPos);
             return;
@@ -3242,6 +4977,10 @@ void Canvas::continueLassoSelect(const QPointF& worldPos) {
     }
     if (m_isRotatingSelection) {
         continueSelectionRotate(worldPos);
+        return;
+    }
+    if (m_scalingSelectionCorner >= 0) {
+        continueSelectionScale(worldPos);
         return;
     }
     if (m_isDraggingSelection) {
@@ -3288,6 +5027,10 @@ void Canvas::endLassoSelect() {
         endSelectionRotate();
         return;
     }
+    if (m_scalingSelectionCorner >= 0) {
+        endSelectionScale();
+        return;
+    }
     if (m_isDraggingSelection) {
         endSelectionDrag();
         return;
@@ -3298,6 +5041,7 @@ void Canvas::endLassoSelect() {
     m_isSelectingLasso = false;
 
     m_selectedIndices.clear();
+    m_lassoRegionMm = QRectF();
     const QRectF lassoBounds = m_lassoWorldPoints.boundingRect();
     const bool isSingleTap =
         !m_lassoWorldPoints.isEmpty() &&
@@ -3311,6 +5055,49 @@ void Canvas::endLassoSelect() {
             if (StrokeMath::strokeSurroundedByLoop(m_strokes[i], m_lassoWorldPoints)) {
                 m_selectedIndices.push_back(i);
             }
+        }
+
+        // If the lasso completely surrounded an image/PDF (and no strokes), select that image
+        // so the user can immediately resize, move, rotate, copy, or Ask AI on it!
+        if (m_selectedIndices.empty()) {
+            const QRectF paddedLoop = lassoBounds.adjusted(-6.0, -6.0, 6.0, 6.0);
+            for (int i = static_cast<int>(m_images.size()) - 1; i >= 0; --i) {
+                const CanvasImage& ci = m_images[static_cast<size_t>(i)];
+                const auto corners = ShapeRecognizer::rectCornersMm(
+                    ci.centerMm, ci.halfW, ci.halfH, ci.angleRad);
+                QPolygonF poly;
+                for (const QPointF& c : corners) poly.append(c);
+                if (paddedLoop.contains(poly.boundingRect())) {
+                    m_selectedImageIndex = i;
+                    break;
+                }
+            }
+        }
+
+        // Also enable AI Region Crop whenever the user circles a piece of a PDF, image,
+        // or strokes (even if no complete stroke or whole image was surrounded!).
+        bool hitsContent = !m_selectedIndices.empty();
+        if (!hitsContent && m_selectedImageIndex < 0) {
+            for (const CanvasImage& ci : m_images) {
+                const qreal d = std::hypot(ci.halfW, ci.halfH);
+                const QRectF aabb(ci.centerMm.x() - d, ci.centerMm.y() - d, d * 2.0, d * 2.0);
+                if (lassoBounds.intersects(aabb)) {
+                    hitsContent = true;
+                    break;
+                }
+            }
+        }
+        if (!hitsContent && m_selectedImageIndex < 0) {
+            for (const Stroke& s : m_strokes) {
+                if (lassoBounds.intersects(StrokeMath::paddedBoundsMm(s))) {
+                    hitsContent = true;
+                    break;
+                }
+            }
+        }
+        if (m_selectedImageIndex < 0 && hitsContent &&
+            lassoBounds.width() >= 3.0 && lassoBounds.height() >= 3.0) {
+            m_lassoRegionMm = lassoBounds;
         }
     }
 
@@ -3337,6 +5124,7 @@ void Canvas::liftSelectionToDragging() {
     if (m_selectedIndices.empty()) {
         return;
     }
+    m_lassoRegionMm = QRectF();
     pushUndoSnapshot(m_strokes);
 
     std::vector<bool> picked(m_strokes.size(), false);
@@ -3383,6 +5171,7 @@ void Canvas::finishSelectionTransform() {
     }
     m_draggingStrokes.clear();
     m_rotateOriginalStrokes.clear();
+    m_scaleOriginalStrokes.clear();
     recomputeSelectionBounds();
     update();
 }
@@ -3474,6 +5263,71 @@ void Canvas::endSelectionRotate() {
         return;
     }
     m_isRotatingSelection = false;
+    finishSelectionTransform();
+}
+
+void Canvas::beginSelectionScale(int cornerIdx, const QPointF& worldPos) {
+    if (m_selectedIndices.empty() || m_selectionBoundsMm.isEmpty() || cornerIdx < 0 || cornerIdx > 3) {
+        return;
+    }
+    // 0=TL, 1=TR, 2=BR, 3=BL -> opposite corner stays anchored cleanly!
+    const QPointF corners[4] = {
+        m_selectionBoundsMm.topLeft(),
+        m_selectionBoundsMm.topRight(),
+        m_selectionBoundsMm.bottomRight(),
+        m_selectionBoundsMm.bottomLeft()
+    };
+    m_scaleOrigCornerMm = corners[cornerIdx];
+    m_scaleAnchorMm = corners[(cornerIdx + 2) % 4];
+    m_scaleCurrentFactor = 1.0;
+    liftSelectionToDragging();
+    m_scaleOriginalStrokes = m_draggingStrokes;
+    m_scalingSelectionCorner = cornerIdx;
+    continueSelectionScale(worldPos);
+}
+
+void Canvas::continueSelectionScale(const QPointF& worldPos) {
+    if (m_scalingSelectionCorner < 0 || m_scaleOriginalStrokes.empty()) {
+        return;
+    }
+    const QPointF origVec = m_scaleOrigCornerMm - m_scaleAnchorMm;
+    const qreal origLenSq = origVec.x() * origVec.x() + origVec.y() * origVec.y();
+    qreal factor = 1.0;
+    if (origLenSq > 1.0) {
+        const QPointF curVec = worldPos - m_scaleAnchorMm;
+        const qreal proj = (curVec.x() * origVec.x() + curVec.y() * origVec.y()) / origLenSq;
+        factor = std::clamp(proj, 0.15, 8.0);
+    } else {
+        const qreal curLen = std::hypot(worldPos.x() - m_scaleAnchorMm.x(),
+                                        worldPos.y() - m_scaleAnchorMm.y());
+        factor = std::clamp(curLen / 10.0, 0.15, 8.0);
+    }
+    m_scaleCurrentFactor = factor;
+
+    for (size_t sIdx = 0; sIdx < m_scaleOriginalStrokes.size(); ++sIdx) {
+        const Stroke& src = m_scaleOriginalStrokes[sIdx];
+        Stroke& dst = m_draggingStrokes[sIdx];
+        dst.baseWidth = std::clamp(src.baseWidth * factor, 0.18, 12.0);
+        for (size_t pIdx = 0; pIdx < src.points.size(); ++pIdx) {
+            dst.points[pIdx].pos = m_scaleAnchorMm + (src.points[pIdx].pos - m_scaleAnchorMm) * factor;
+        }
+        if (src.shapeKind == StrokeShapeKind::Rectangle ||
+            src.shapeKind == StrokeShapeKind::Ellipse) {
+            dst.shapeCenterMm = m_scaleAnchorMm + (src.shapeCenterMm - m_scaleAnchorMm) * factor;
+            dst.shapeHalfW = std::max(1.0, src.shapeHalfW * factor);
+            dst.shapeHalfH = std::max(1.0, src.shapeHalfH * factor);
+        }
+        StrokeMath::recomputeBounds(dst);
+    }
+    recomputeSelectionBounds();
+    update();
+}
+
+void Canvas::endSelectionScale() {
+    if (m_scalingSelectionCorner < 0) {
+        return;
+    }
+    m_scalingSelectionCorner = -1;
     finishSelectionTransform();
 }
 
@@ -3648,9 +5502,11 @@ void Canvas::endRectRotate() {
 void Canvas::tabletEvent(QTabletEvent* event) {
     if (!m_isDrawing && !m_isErasing && !m_isSelectingLasso &&
         !m_isDraggingSelection && !m_isRotatingSelection &&
+        m_scalingSelectionCorner < 0 &&
         m_editingLineEndpoint < 0 && m_editingRectCorner < 0 && !m_isRotatingRect &&
         !m_isDraggingImage && m_editingImageCorner < 0 && !m_isRotatingImage &&
-        !m_isPenPanning && childAt(event->position().toPoint()) != nullptr) {
+        !m_isPenPanning && m_draggingAudioPinIndex < 0 &&
+        childAt(event->position().toPoint()) != nullptr) {
         event->ignore();
         return;
     }
@@ -3777,6 +5633,23 @@ void Canvas::tabletEvent(QTabletEvent* event) {
         }
         m_isPenPanning = false;
 
+        // Check movable Audio Stickers first so tapping with the stylus plays/pauses or drags!
+        if (!physicalEraser) {
+            bool hitRm = false;
+            const int pinIdx = hitTestAudioPin(event->position(), hitRm);
+            if (pinIdx >= 0) {
+                if (hitRm) {
+                    removeAudioPin(m_audioPins[static_cast<size_t>(pinIdx)].id);
+                } else {
+                    m_draggingAudioPinIndex = pinIdx;
+                    m_audioPinPressScreen = event->position();
+                    m_audioPinDragStartMm = m_audioPins[static_cast<size_t>(pinIdx)].posMm;
+                    m_audioPinMoved = false;
+                }
+                break;
+            }
+        }
+
         if (!m_buttonToggleMode) {
             if (const auto mapped = resolveButtonAction()) {
                 switch (*mapped) {
@@ -3827,7 +5700,34 @@ void Canvas::tabletEvent(QTabletEvent* event) {
     }
 
     case QEvent::TabletMove:
-        if (m_isPenPanning) {
+        if (m_draggingAudioPinIndex >= 0 &&
+            m_draggingAudioPinIndex < static_cast<int>(m_audioPins.size())) {
+            if (event->pressure() <= 0.0 && event->buttons() == Qt::NoButton) {
+                const int idx = m_draggingAudioPinIndex;
+                const bool moved = m_audioPinMoved;
+                m_draggingAudioPinIndex = -1;
+                m_audioPinMoved = false;
+                if (moved) {
+                    emit documentModified();
+                    update();
+                } else if (idx >= 0 && idx < static_cast<int>(m_audioPins.size())) {
+                    emit audioPinPlayRequested(m_audioPins[static_cast<size_t>(idx)].clipId);
+                }
+            } else {
+                const QPointF deltaPx = event->position() - m_audioPinPressScreen;
+                if (!m_audioPinMoved && std::hypot(deltaPx.x(), deltaPx.y()) > 9.0) {
+                    m_audioPinMoved = true;
+                }
+                if (m_audioPinMoved) {
+                    QPointF origin;
+                    qreal ppm = 1.0;
+                    computeView(origin, ppm);
+                    m_audioPins[static_cast<size_t>(m_draggingAudioPinIndex)].posMm =
+                        m_audioPinDragStartMm + deltaPx / ppm;
+                    update();
+                }
+            }
+        } else if (m_isPenPanning) {
             if (event->pressure() <= 0.0 && event->buttons() == Qt::NoButton) {
                 m_isPenPanning = false;
                 m_sharpTimer.stop();
@@ -3857,7 +5757,7 @@ void Canvas::tabletEvent(QTabletEvent* event) {
                 continueLaser(worldPos);
             }
         } else if (m_isSelectingLasso || m_isDraggingSelection ||
-                   m_isRotatingSelection || m_editingLineEndpoint >= 0 ||
+                   m_isRotatingSelection || m_scalingSelectionCorner >= 0 || m_editingLineEndpoint >= 0 ||
                    m_editingRectCorner >= 0 || m_isRotatingRect ||
                    m_isDraggingImage || m_editingImageCorner >= 0 || m_isRotatingImage) {
             if (event->pressure() <= 0.0 && event->buttons() == Qt::NoButton) {
@@ -3875,7 +5775,18 @@ void Canvas::tabletEvent(QTabletEvent* event) {
         break;
 
     case QEvent::TabletRelease:
-        if (m_isPenPanning) {
+        if (m_draggingAudioPinIndex >= 0) {
+            const int idx = m_draggingAudioPinIndex;
+            const bool moved = m_audioPinMoved;
+            m_draggingAudioPinIndex = -1;
+            m_audioPinMoved = false;
+            if (moved) {
+                emit documentModified();
+                update();
+            } else if (idx >= 0 && idx < static_cast<int>(m_audioPins.size())) {
+                emit audioPinPlayRequested(m_audioPins[static_cast<size_t>(idx)].clipId);
+            }
+        } else if (m_isPenPanning) {
             m_isPenPanning = false;
             m_sharpTimer.stop();
             m_isNavigating = false;
@@ -3885,7 +5796,7 @@ void Canvas::tabletEvent(QTabletEvent* event) {
         } else if (m_isLaserDrawing) {
             endLaser();
         } else if (m_isSelectingLasso || m_isDraggingSelection ||
-                   m_isRotatingSelection || m_editingLineEndpoint >= 0 ||
+                   m_isRotatingSelection || m_scalingSelectionCorner >= 0 || m_editingLineEndpoint >= 0 ||
                    m_editingRectCorner >= 0 || m_isRotatingRect ||
                    m_isDraggingImage || m_editingImageCorner >= 0 || m_isRotatingImage) {
             endLassoSelect();
@@ -3911,19 +5822,35 @@ void Canvas::mousePressEvent(QMouseEvent* event) {
         m_isMiddlePanning = true;
         m_lastMousePanPos = event->position();
         event->accept();
-    } else if (event->button() == Qt::RightButton ||
-               (event->button() == Qt::LeftButton && m_toolMode == ToolMode::Eraser)) {
+    } else if (event->button() == Qt::LeftButton) {
+        bool hitRm = false;
+        const int pinIdx = hitTestAudioPin(event->position(), hitRm);
+        if (pinIdx >= 0) {
+            if (hitRm) {
+                removeAudioPin(m_audioPins[static_cast<size_t>(pinIdx)].id);
+            } else {
+                m_draggingAudioPinIndex = pinIdx;
+                m_audioPinPressScreen = event->position();
+                m_audioPinDragStartMm = m_audioPins[static_cast<size_t>(pinIdx)].posMm;
+                m_audioPinMoved = false;
+            }
+            event->accept();
+            return;
+        }
+        if (m_toolMode == ToolMode::Eraser) {
+            clearSelection();
+            beginErase(screenToWorld(event->position()));
+        } else if (m_toolMode == ToolMode::Lasso) {
+            beginLassoSelect(screenToWorld(event->position()));
+        } else if (m_toolMode == ToolMode::Laser) {
+            beginLaser(screenToWorld(event->position()));
+        } else {
+            beginStroke(screenToWorld(event->position()), 0.55);
+        }
+        event->accept();
+    } else if (event->button() == Qt::RightButton) {
         clearSelection();
         beginErase(screenToWorld(event->position()));
-        event->accept();
-    } else if (event->button() == Qt::LeftButton && m_toolMode == ToolMode::Lasso) {
-        beginLassoSelect(screenToWorld(event->position()));
-        event->accept();
-    } else if (event->button() == Qt::LeftButton && m_toolMode == ToolMode::Laser) {
-        beginLaser(screenToWorld(event->position()));
-        event->accept();
-    } else if (event->button() == Qt::LeftButton) {
-        beginStroke(screenToWorld(event->position()), 0.55);
         event->accept();
     }
 }
@@ -3933,7 +5860,22 @@ void Canvas::mouseMoveEvent(QMouseEvent* event) {
         event->ignore();
         return;
     }
-    if (m_isMiddlePanning) {
+    if (m_draggingAudioPinIndex >= 0 &&
+        m_draggingAudioPinIndex < static_cast<int>(m_audioPins.size())) {
+        const QPointF deltaPx = event->position() - m_audioPinPressScreen;
+        if (!m_audioPinMoved && std::hypot(deltaPx.x(), deltaPx.y()) > 9.0) {
+            m_audioPinMoved = true;
+        }
+        if (m_audioPinMoved) {
+            QPointF origin;
+            qreal ppm = 1.0;
+            computeView(origin, ppm);
+            m_audioPins[static_cast<size_t>(m_draggingAudioPinIndex)].posMm =
+                m_audioPinDragStartMm + deltaPx / ppm;
+            update();
+        }
+        event->accept();
+    } else if (m_isMiddlePanning) {
         QPointF origin;
         qreal ppm = 1.0;
         computeView(origin, ppm);
@@ -3968,7 +5910,19 @@ void Canvas::mouseReleaseEvent(QMouseEvent* event) {
         event->ignore();
         return;
     }
-    if (event->button() == Qt::MiddleButton && m_isMiddlePanning) {
+    if (event->button() == Qt::LeftButton && m_draggingAudioPinIndex >= 0) {
+        const int idx = m_draggingAudioPinIndex;
+        const bool moved = m_audioPinMoved;
+        m_draggingAudioPinIndex = -1;
+        m_audioPinMoved = false;
+        if (moved) {
+            emit documentModified();
+            update();
+        } else if (idx >= 0 && idx < static_cast<int>(m_audioPins.size())) {
+            emit audioPinPlayRequested(m_audioPins[static_cast<size_t>(idx)].clipId);
+        }
+        event->accept();
+    } else if (event->button() == Qt::MiddleButton && m_isMiddlePanning) {
         m_isMiddlePanning = false;
         m_sharpTimer.stop();
         m_isNavigating = false;
@@ -4130,7 +6084,7 @@ bool Canvas::event(QEvent* e) {
         }
 
         if (m_isDrawing || m_isLaserDrawing || m_isErasing || m_isSelectingLasso ||
-            m_isDraggingSelection || m_isRotatingSelection ||
+            m_isDraggingSelection || m_isRotatingSelection || m_scalingSelectionCorner >= 0 ||
             m_editingLineEndpoint >= 0 || m_editingRectCorner >= 0 || m_isRotatingRect ||
             m_isDraggingImage || m_editingImageCorner >= 0 || m_isRotatingImage) {
             resetTouchIds();
@@ -4139,6 +6093,17 @@ bool Canvas::event(QEvent* e) {
         }
 
         const bool penNearby = m_hasSeenPen && (m_lastPenTimer.elapsed() < kPenPalmCooldownMs);
+
+        if (pts.size() >= 2 && m_audioPinTouchId != -1) {
+            if (m_draggingAudioPinIndex >= 0 &&
+                m_draggingAudioPinIndex < static_cast<int>(m_audioPins.size())) {
+                m_audioPins[static_cast<size_t>(m_draggingAudioPinIndex)].posMm = m_audioPinDragStartMm;
+                update();
+            }
+            m_audioPinTouchId = -1;
+            m_draggingAudioPinIndex = -1;
+            m_audioPinMoved = false;
+        }
 
         if (pts.size() >= 3) {
             // Don't pinch/pan when 3+ fingers are down (keeps 3-finger Redo rock-steady).
@@ -4202,6 +6167,42 @@ bool Canvas::event(QEvent* e) {
                 e->accept();
                 return true;
             }
+            // Allow 1-finger tapping/dragging Audio Stickers directly on touchscreens!
+            if (e->type() == QEvent::TouchBegin && m_audioPinTouchId == -1) {
+                bool hitRm = false;
+                const int pinIdx = hitTestAudioPin(pt.position(), hitRm);
+                if (pinIdx >= 0) {
+                    if (hitRm) {
+                        removeAudioPin(m_audioPins[static_cast<size_t>(pinIdx)].id);
+                    } else {
+                        m_draggingAudioPinIndex = pinIdx;
+                        m_audioPinTouchId = pt.id();
+                        m_audioPinPressScreen = pt.position();
+                        m_audioPinDragStartMm = m_audioPins[static_cast<size_t>(pinIdx)].posMm;
+                        m_audioPinMoved = false;
+                    }
+                    e->accept();
+                    return true;
+                }
+            }
+            if (m_audioPinTouchId != -1 && pt.id() == m_audioPinTouchId &&
+                m_draggingAudioPinIndex >= 0 &&
+                m_draggingAudioPinIndex < static_cast<int>(m_audioPins.size())) {
+                const QPointF deltaPx = pt.position() - m_audioPinPressScreen;
+                if (!m_audioPinMoved && std::hypot(deltaPx.x(), deltaPx.y()) > 9.0) {
+                    m_audioPinMoved = true;
+                }
+                if (m_audioPinMoved) {
+                    QPointF origin;
+                    qreal ppm = 1.0;
+                    computeView(origin, ppm);
+                    m_audioPins[static_cast<size_t>(m_draggingAudioPinIndex)].posMm =
+                        m_audioPinDragStartMm + deltaPx / ppm;
+                    update();
+                }
+                e->accept();
+                return true;
+            }
             if (!m_isPanningTouch || pt.id() != m_panTouchId) {
                 m_isPanningTouch = true;
                 m_panTouchId = pt.id();
@@ -4237,6 +6238,28 @@ bool Canvas::event(QEvent* e) {
 
     case QEvent::TouchEnd:
     case QEvent::TouchCancel: {
+        if (m_audioPinTouchId != -1) {
+            const int idx = m_draggingAudioPinIndex;
+            const bool moved = m_audioPinMoved;
+            m_audioPinTouchId = -1;
+            m_draggingAudioPinIndex = -1;
+            m_audioPinMoved = false;
+            if (e->type() == QEvent::TouchEnd && idx >= 0 &&
+                idx < static_cast<int>(m_audioPins.size())) {
+                if (moved) {
+                    emit documentModified();
+                    update();
+                } else {
+                    emit audioPinPlayRequested(m_audioPins[static_cast<size_t>(idx)].clipId);
+                }
+            } else if (idx >= 0 && idx < static_cast<int>(m_audioPins.size())) {
+                m_audioPins[static_cast<size_t>(idx)].posMm = m_audioPinDragStartMm;
+                update();
+            }
+            resetTouchIds();
+            e->accept();
+            return true;
+        }
         const bool wasSinglePan = m_isPanningTouch && !m_isPinching;
         const int tapFingers = m_gestureMaxFingers;
         const qint64 tapDurationMs = m_gestureTimer.isValid() ? m_gestureTimer.elapsed() : 9999;

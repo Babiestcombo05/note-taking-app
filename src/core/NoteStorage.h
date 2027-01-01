@@ -76,9 +76,27 @@ bool renameNote(const QString& oldFilePath, const QString& newTitle, QString& ou
 // Moves a note file (and copies any referenced .assets PDFs) into targetFolderPath.
 bool moveNote(const QString& filePath, const QString& targetFolderPath, QString& outNewFilePath);
 
-// Safely deletes a note file or folder (handles Windows OneDrive cloud/read-only folders cleanly).
+// Safely deletes a note file or folder permanently (handles Windows OneDrive cloud/read-only folders cleanly).
 bool deleteNoteFile(const QString& filePath, QString* outError = nullptr);
 bool deleteFolder(const QString& folderPath, QString* outError = nullptr);
+
+// --- In-App Trash (<storageRoot>/.trash/) ---
+struct TrashedItem {
+    QString trashEntryDir;      // <root>/.trash/<uniqueId>
+    QString storedPath;         // actual .noteapp file or folder inside trashEntryDir
+    bool isFolder = false;
+    QString originalRelParent;  // original parent folder relative to storageRoot ("" = root)
+    QDateTime deletedAt;
+    NoteSummary noteSummary;    // populated when !isFolder
+    FolderMeta folderMeta;      // populated when isFolder
+};
+
+bool moveNoteToAppTrash(const QString& rootPath, const QString& filePath, QString* outError = nullptr);
+bool moveFolderToAppTrash(const QString& rootPath, const QString& folderPath, QString* outError = nullptr);
+QList<TrashedItem> listTrashItems(const QString& rootPath);
+bool restoreTrashItem(const QString& rootPath, const TrashedItem& item, QString* outError = nullptr);
+bool permanentlyDeleteTrashItem(const TrashedItem& item, QString* outError = nullptr);
+bool emptyAppTrash(const QString& rootPath, QString* outError = nullptr);
 
 // --- Multi-Cloud Sync (OneDrive, Google Drive, Dropbox, iCloud, Custom) & Green-Tick Pinning ---
 enum class CloudProvider {

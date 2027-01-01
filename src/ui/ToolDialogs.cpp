@@ -21,6 +21,7 @@
 #include <QRadioButton>
 #include <QScrollArea>
 #include <QSlider>
+#include <QSpinBox>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -922,6 +923,467 @@ int showStickerPicker(QWidget* parentWindow, QWidget* anchorBtn, BarEdge edge,
     dlg.move(anchorNearButton(anchorBtn, dlg.size(), edge, parentWindow));
     dlg.exec();
     return chosenIndex;
+}
+
+ShapePickerResult showShapePicker(QWidget* parentWindow, QWidget* anchorBtn, BarEdge edge,
+                                  const QColor& previewColor) {
+    ShapePickerResult result;
+
+    QDialog dlg(parentWindow, Qt::Popup | Qt::FramelessWindowHint);
+    dlg.setStyleSheet(
+        "QDialog { background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 14px; }"
+        "QLabel { color: #0F172A; font-size: 12px; }"
+        "QSpinBox { background: #F8FAFC; color: #0F172A; border: 1px solid #CBD5E1; "
+        "  border-radius: 7px; padding: 3px 6px; font-size: 12px; font-weight: 700; }");
+
+    auto* outer = new QVBoxLayout(&dlg);
+    outer->setContentsMargins(14, 12, 14, 12);
+    outer->setSpacing(9);
+
+    auto* hdrRow = new QHBoxLayout();
+    auto* title = new QLabel("Geometric Shapes", &dlg);
+    title->setStyleSheet("font-size: 13.5px; font-weight: 800; color: #0F172A;");
+    auto* sub = new QLabel("Tap to paste onto page", &dlg);
+    sub->setStyleSheet("font-size: 11px; color: #64748B;");
+    hdrRow->addWidget(title);
+    hdrRow->addStretch(1);
+    hdrRow->addWidget(sub);
+    outer->addLayout(hdrRow);
+
+    const QColor ink = previewColor.isValid() ? previewColor : QColor("#1F2937");
+    constexpr qreal kPi = 3.14159265358979323846;
+
+    auto makeShapeTileIcon = [ink](GeometricShapeKind kind) -> QIcon {
+        constexpr int sz = 36;
+        constexpr qreal dpr = 2.0;
+        QPixmap pm(qRound(sz * dpr), qRound(sz * dpr));
+        pm.setDevicePixelRatio(dpr);
+        pm.fill(Qt::transparent);
+
+        QPainter p(&pm);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(QPen(ink, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        QColor fill = ink;
+        fill.setAlpha(24);
+        p.setBrush(fill);
+
+        const QPointF c(sz * 0.5, sz * 0.5);
+        constexpr qreal r = 12.2;
+
+        auto drawPoly = [&](int sides, qreal startAng) {
+            QPolygonF poly;
+            for (int i = 0; i < sides; ++i) {
+                const qreal a = startAng + (2.0 * kPi * i) / sides;
+                poly.append(QPointF(c.x() + r * std::cos(a), c.y() + r * std::sin(a)));
+            }
+            p.drawPolygon(poly);
+        };
+
+        switch (kind) {
+        case GeometricShapeKind::Square:
+            p.drawRect(QRectF(c.x() - 10.5, c.y() - 10.5, 21.0, 21.0));
+            break;
+        case GeometricShapeKind::Rectangle:
+            p.drawRect(QRectF(c.x() - 13.5, c.y() - 8.5, 27.0, 17.0));
+            break;
+        case GeometricShapeKind::Circle:
+            p.drawEllipse(c, 11.5, 11.5);
+            break;
+        case GeometricShapeKind::Ellipse:
+            p.drawEllipse(c, 13.5, 8.2);
+            break;
+        case GeometricShapeKind::Triangle:
+            drawPoly(3, -kPi * 0.5);
+            break;
+        case GeometricShapeKind::RightTriangle: {
+            QPolygonF tri;
+            tri << QPointF(c.x() - 11.0, c.y() + 10.5)
+                << QPointF(c.x() + 11.5, c.y() + 10.5)
+                << QPointF(c.x() - 11.0, c.y() - 10.5);
+            p.drawPolygon(tri);
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(ink, 1.3));
+            p.drawPolyline(QPolygonF{
+                QPointF(c.x() - 11.0, c.y() + 5.5),
+                QPointF(c.x() - 6.0,  c.y() + 5.5),
+                QPointF(c.x() - 6.0,  c.y() + 10.5)
+            });
+            break;
+        }
+        case GeometricShapeKind::Diamond: {
+            QPolygonF d;
+            d << QPointF(c.x(), c.y() - 12.8) << QPointF(c.x() + 9.5, c.y())
+              << QPointF(c.x(), c.y() + 12.8) << QPointF(c.x() - 9.5, c.y());
+            p.drawPolygon(d);
+            break;
+        }
+        case GeometricShapeKind::Pentagon:
+            drawPoly(5, -kPi * 0.5);
+            break;
+        case GeometricShapeKind::Hexagon:
+            drawPoly(6, 0.0);
+            break;
+        case GeometricShapeKind::Octagon:
+            drawPoly(8, kPi / 8.0);
+            break;
+        case GeometricShapeKind::Star: {
+            QPolygonF st;
+            for (int i = 0; i < 10; ++i) {
+                const qreal rad = (i % 2 == 0) ? 12.6 : 5.2;
+                const qreal a = -kPi * 0.5 + (kPi * i) / 5.0;
+                st.append(QPointF(c.x() + rad * std::cos(a), c.y() + rad * std::sin(a)));
+            }
+            p.drawPolygon(st);
+            break;
+        }
+        case GeometricShapeKind::Line:
+            p.setBrush(Qt::NoBrush);
+            p.drawLine(QPointF(c.x() - 12.5, c.y() + 7.5), QPointF(c.x() + 12.5, c.y() - 7.5));
+            break;
+        case GeometricShapeKind::Arrow:
+            p.setBrush(Qt::NoBrush);
+            p.drawLine(QPointF(c.x() - 12.5, c.y()), QPointF(c.x() + 11.5, c.y()));
+            p.drawPolyline(QPolygonF{
+                QPointF(c.x() + 6.0,  c.y() - 5.2),
+                QPointF(c.x() + 11.8, c.y()),
+                QPointF(c.x() + 6.0,  c.y() + 5.2)
+            });
+            break;
+        case GeometricShapeKind::DoubleArrow:
+            p.setBrush(Qt::NoBrush);
+            p.drawLine(QPointF(c.x() - 11.5, c.y()), QPointF(c.x() + 11.5, c.y()));
+            p.drawPolyline(QPolygonF{
+                QPointF(c.x() + 6.2,  c.y() - 4.8),
+                QPointF(c.x() + 11.8, c.y()),
+                QPointF(c.x() + 6.2,  c.y() + 4.8)
+            });
+            p.drawPolyline(QPolygonF{
+                QPointF(c.x() - 6.2,  c.y() - 4.8),
+                QPointF(c.x() - 11.8, c.y()),
+                QPointF(c.x() - 6.2,  c.y() + 4.8)
+            });
+            break;
+        case GeometricShapeKind::Axes2D:
+            p.setBrush(Qt::NoBrush);
+            p.drawLine(QPointF(c.x() - 12.0, c.y() + 6.0), QPointF(c.x() + 12.5, c.y() + 6.0));
+            p.drawLine(QPointF(c.x() - 6.0,  c.y() + 12.0), QPointF(c.x() - 6.0,  c.y() - 12.5));
+            p.drawPolyline(QPolygonF{
+                QPointF(c.x() + 8.5,  c.y() + 3.0),
+                QPointF(c.x() + 12.5, c.y() + 6.0),
+                QPointF(c.x() + 8.5,  c.y() + 9.0)
+            });
+            p.drawPolyline(QPolygonF{
+                QPointF(c.x() - 9.0,  c.y() - 8.5),
+                QPointF(c.x() - 6.0,  c.y() - 12.5),
+                QPointF(c.x() - 3.0,  c.y() - 8.5)
+            });
+            break;
+        case GeometricShapeKind::RegularNGon:
+            drawPoly(7, -kPi * 0.5);
+            break;
+        }
+        return QIcon(pm);
+    };
+
+    struct TileItem {
+        GeometricShapeKind kind;
+        const char* label;
+    };
+    const TileItem items[] = {
+        {GeometricShapeKind::Square,        "Square"},
+        {GeometricShapeKind::Rectangle,     "Rectangle"},
+        {GeometricShapeKind::Circle,        "Circle"},
+        {GeometricShapeKind::Ellipse,       "Ellipse"},
+        {GeometricShapeKind::Triangle,      "Triangle"},
+        {GeometricShapeKind::RightTriangle, "Right △"},
+        {GeometricShapeKind::Diamond,       "Diamond"},
+        {GeometricShapeKind::Star,          "Star"},
+        {GeometricShapeKind::Pentagon,      "Pentagon"},
+        {GeometricShapeKind::Hexagon,       "Hexagon"},
+        {GeometricShapeKind::Octagon,       "Octagon"},
+        {GeometricShapeKind::Line,          "Line"},
+        {GeometricShapeKind::Arrow,         "Arrow →"},
+        {GeometricShapeKind::DoubleArrow,   "Double ↔"},
+        {GeometricShapeKind::Axes2D,        "XY Axes"}
+    };
+
+    auto* grid = new QGridLayout();
+    grid->setSpacing(6);
+    constexpr int cols = 4;
+
+    const QString tileStyle =
+        "QPushButton {"
+        "  background: #F8FAFC; color: #1E293B; border: 1.5px solid #E2E8F0;"
+        "  border-radius: 10px; padding: 5px 3px; font-size: 10.5px; font-weight: 600;"
+        "}"
+        "QPushButton:hover { background: #EFF6FF; border-color: #2563EB; color: #1D4ED8; }";
+
+    for (int i = 0; i < static_cast<int>(std::size(items)); ++i) {
+        auto* cell = new QWidget(&dlg);
+        auto* cellLay = new QVBoxLayout(cell);
+        cellLay->setContentsMargins(0, 0, 0, 0);
+        cellLay->setSpacing(2);
+
+        auto* btn = new QPushButton(cell);
+        btn->setFixedSize(70, 56);
+        btn->setIcon(makeShapeTileIcon(items[i].kind));
+        btn->setIconSize(QSize(36, 36));
+        btn->setCursor(Qt::PointingHandCursor);
+        btn->setFocusPolicy(Qt::NoFocus);
+        btn->setToolTip(QString("Insert %1").arg(QString::fromUtf8(items[i].label)));
+        btn->setStyleSheet(tileStyle);
+
+        auto* lbl = new QLabel(QString::fromUtf8(items[i].label), cell);
+        lbl->setAlignment(Qt::AlignCenter);
+        lbl->setStyleSheet("font-size: 10px; font-weight: 600; color: #475569;");
+
+        const GeometricShapeKind k = items[i].kind;
+        QObject::connect(btn, &QPushButton::clicked, &dlg, [&result, &dlg, k]() {
+            result.accepted = true;
+            result.kind = k;
+            dlg.accept();
+        });
+
+        cellLay->addWidget(btn, 0, Qt::AlignHCenter);
+        cellLay->addWidget(lbl);
+        grid->addWidget(cell, i / cols, i % cols);
+    }
+    outer->addLayout(grid);
+
+    // Regular N-gon custom builder row (e.g. 7-gon, 9-gon, 10-gon, 12-gon...)
+    auto* polySep = new QFrame(&dlg);
+    polySep->setFrameShape(QFrame::HLine);
+    polySep->setStyleSheet("color: #E2E8F0;");
+    outer->addWidget(polySep);
+
+    auto* polyRow = new QHBoxLayout();
+    polyRow->setSpacing(6);
+    auto* polyLbl = new QLabel("Regular Polygon:", &dlg);
+    polyLbl->setStyleSheet("font-size: 11.5px; font-weight: 700; color: #334155;");
+    auto* sidesSpin = new QSpinBox(&dlg);
+    sidesSpin->setRange(3, 16);
+    sidesSpin->setValue(7);
+    sidesSpin->setSuffix(" sides");
+    auto* insertPolyBtn = new QPushButton("Insert", &dlg);
+    insertPolyBtn->setCursor(Qt::PointingHandCursor);
+    insertPolyBtn->setFocusPolicy(Qt::NoFocus);
+    insertPolyBtn->setStyleSheet(
+        "QPushButton { background: #2563EB; color: #FFFFFF; border: none; "
+        "border-radius: 7px; padding: 5px 12px; font-size: 11.5px; font-weight: 700; }"
+        "QPushButton:hover { background: #1D4ED8; }");
+    QObject::connect(insertPolyBtn, &QPushButton::clicked, &dlg, [&result, &dlg, sidesSpin]() {
+        result.accepted = true;
+        result.kind = GeometricShapeKind::RegularNGon;
+        result.customSides = sidesSpin->value();
+        dlg.accept();
+    });
+
+    polyRow->addWidget(polyLbl);
+    polyRow->addWidget(sidesSpin);
+    polyRow->addStretch(1);
+    polyRow->addWidget(insertPolyBtn);
+    outer->addLayout(polyRow);
+
+    dlg.adjustSize();
+    dlg.move(anchorNearButton(anchorBtn, dlg.size(), edge, parentWindow));
+    dlg.exec();
+    return result;
+}
+
+SelectionStyleResult showSelectionStylePopup(QWidget* parentWindow, QWidget* anchorBtn,
+                                             const QColor& initialColor, qreal initialWidthMm) {
+    SelectionStyleResult res;
+    res.color = initialColor.isValid() ? initialColor : QColor("#1F2937");
+    res.widthMm = std::clamp(initialWidthMm, 0.15, 12.0);
+
+    QDialog dlg(parentWindow, Qt::Popup | Qt::FramelessWindowHint);
+    dlg.setStyleSheet(
+        "QDialog { background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 14px; }"
+        "QLabel { color: #0F172A; font-size: 12px; }");
+
+    auto* outer = new QVBoxLayout(&dlg);
+    outer->setContentsMargins(14, 12, 14, 12);
+    outer->setSpacing(10);
+
+    auto* title = new QLabel("Edit Selected Strokes", &dlg);
+    title->setStyleSheet("font-size: 13px; font-weight: 800; color: #0F172A;");
+    outer->addWidget(title);
+
+    // Live stroke preview banner
+    PenSettingsState previewState;
+    previewState.color = res.color;
+    previewState.widthMm = std::clamp(res.widthMm, 0.15, 6.0);
+    previewState.penType = PenType::Ballpoint;
+    previewState.pressureSensitivity = 0.0;
+    auto* preview = new PenPreviewWidget(previewState, &dlg);
+    preview->setFixedHeight(50);
+    outer->addWidget(preview);
+
+    // Color palette grid
+    auto* colHdrRow = new QHBoxLayout();
+    auto* colLbl = new QLabel("Color:", &dlg);
+    colLbl->setStyleSheet("font-size: 11.5px; font-weight: 700; color: #475569;");
+    auto* colStateLbl = new QLabel("Unchanged", &dlg);
+    colStateLbl->setStyleSheet("font-size: 10.5px; color: #94A3B8;");
+    colHdrRow->addWidget(colLbl);
+    colHdrRow->addStretch(1);
+    colHdrRow->addWidget(colStateLbl);
+    outer->addLayout(colHdrRow);
+
+    const QList<QColor> palette = {
+        QColor("#1F2937"), QColor("#0F172A"), QColor("#DC2626"), QColor("#EA580C"),
+        QColor("#CA8A04"), QColor("#16A34A"), QColor("#0D9488"), QColor("#2563EB"),
+        QColor("#7C3AED"), QColor("#DB2777"), QColor("#64748B"), QColor("#FFFFFF")
+    };
+    auto* colGrid = new QGridLayout();
+    colGrid->setSpacing(6);
+    QList<QPushButton*> dotBtns;
+
+    auto refreshDots = [&]() {
+        for (int i = 0; i < dotBtns.size(); ++i) {
+            const bool sel = (res.color == palette[i]);
+            dotBtns[i]->setIcon(Icons::makeColorDotIcon(palette[i], sel));
+        }
+        previewState.color = res.color;
+        preview->updatePen(previewState);
+        colStateLbl->setText(res.applyColor ? res.color.name().toUpper() : "Unchanged");
+        colStateLbl->setStyleSheet(res.applyColor
+                                       ? "font-size: 10.5px; font-weight: 700; color: #2563EB;"
+                                       : "font-size: 10.5px; color: #94A3B8;");
+    };
+
+    for (int i = 0; i < palette.size(); ++i) {
+        auto* dot = new QPushButton(&dlg);
+        dot->setFixedSize(30, 30);
+        dot->setIconSize(QSize(26, 26));
+        dot->setCursor(Qt::PointingHandCursor);
+        dot->setFocusPolicy(Qt::NoFocus);
+        dot->setStyleSheet("QPushButton { background: transparent; border: none; padding: 0px; }");
+        const QColor c = palette[i];
+        QObject::connect(dot, &QPushButton::clicked, &dlg, [&, c]() {
+            res.color = c;
+            res.applyColor = true;
+            refreshDots();
+        });
+        dotBtns.append(dot);
+        colGrid->addWidget(dot, i / 6, i % 6);
+    }
+    outer->addLayout(colGrid);
+
+    auto* customColBtn = new QPushButton("Custom Color…", &dlg);
+    customColBtn->setCursor(Qt::PointingHandCursor);
+    customColBtn->setFocusPolicy(Qt::NoFocus);
+    customColBtn->setStyleSheet(
+        "QPushButton { background: #F8FAFC; color: #334155; border: 1px solid #CBD5E1; "
+        "border-radius: 7px; padding: 5px 10px; font-size: 11.5px; font-weight: 600; }"
+        "QPushButton:hover { background: #E2E8F0; }");
+    QObject::connect(customColBtn, &QPushButton::clicked, &dlg, [&]() {
+        const QColor chosen = QColorDialog::getColor(res.color, parentWindow, "Choose Stroke Color");
+        if (chosen.isValid()) {
+            res.color = chosen;
+            res.applyColor = true;
+            refreshDots();
+        }
+    });
+    outer->addWidget(customColBtn);
+
+    // Thickness slider + quick presets
+    auto* sizeHdrRow = new QHBoxLayout();
+    auto* sizeLbl = new QLabel("Thickness:", &dlg);
+    sizeLbl->setStyleSheet("font-size: 11.5px; font-weight: 700; color: #475569;");
+    auto* sizeValLbl = new QLabel(QString("%1 mm (Unchanged)").arg(res.widthMm, 0, 'f', 2), &dlg);
+    sizeValLbl->setStyleSheet("font-size: 10.5px; color: #94A3B8;");
+    sizeHdrRow->addWidget(sizeLbl);
+    sizeHdrRow->addStretch(1);
+    sizeHdrRow->addWidget(sizeValLbl);
+    outer->addLayout(sizeHdrRow);
+
+    auto* sizeSlider = new QSlider(Qt::Horizontal, &dlg);
+    sizeSlider->setRange(15, 800); // 0.15 mm .. 8.00 mm
+    sizeSlider->setValue(std::clamp(qRound(res.widthMm * 100.0), 15, 800));
+    outer->addWidget(sizeSlider);
+
+    auto updateWidthUi = [&](qreal wMm, bool markChanged) {
+        res.widthMm = std::clamp(wMm, 0.15, 8.0);
+        if (markChanged) res.applyWidth = true;
+        previewState.widthMm = std::clamp(res.widthMm, 0.15, 6.0);
+        preview->updatePen(previewState);
+        sizeValLbl->setText(res.applyWidth
+                                ? QString("%1 mm").arg(res.widthMm, 0, 'f', 2)
+                                : QString("%1 mm (Unchanged)").arg(res.widthMm, 0, 'f', 2));
+        sizeValLbl->setStyleSheet(res.applyWidth
+                                      ? "font-size: 10.5px; font-weight: 700; color: #2563EB;"
+                                      : "font-size: 10.5px; color: #94A3B8;");
+    };
+
+    QObject::connect(sizeSlider, &QSlider::valueChanged, &dlg, [&](int v) {
+        updateWidthUi(v / 100.0, true);
+    });
+
+    auto* presetRow = new QHBoxLayout();
+    presetRow->setSpacing(5);
+    const qreal presets[] = {0.35, 0.65, 1.2, 2.5, 4.5};
+    const char* presetLbls[] = {"0.35", "0.65", "1.2", "2.5", "4.5"};
+    for (int i = 0; i < 5; ++i) {
+        auto* pb = new QPushButton(presetLbls[i], &dlg);
+        pb->setCursor(Qt::PointingHandCursor);
+        pb->setFocusPolicy(Qt::NoFocus);
+        pb->setStyleSheet(
+            "QPushButton { background: #F1F5F9; color: #334155; border: 1px solid #CBD5E1; "
+            "border-radius: 6px; padding: 3px 6px; font-size: 11px; font-weight: 700; }"
+            "QPushButton:hover { background: #EFF6FF; border-color: #2563EB; color: #1D4ED8; }");
+        const qreal pw = presets[i];
+        QObject::connect(pb, &QPushButton::clicked, &dlg, [&, pw]() {
+            sizeSlider->setValue(qRound(pw * 100.0));
+            updateWidthUi(pw, true);
+        });
+        presetRow->addWidget(pb, 1);
+    }
+    outer->addLayout(presetRow);
+
+    // Bottom Cancel / Apply row
+    auto* btnRow = new QHBoxLayout();
+    btnRow->setSpacing(6);
+    auto* cancelBtn = new QPushButton("Cancel", &dlg);
+    cancelBtn->setCursor(Qt::PointingHandCursor);
+    cancelBtn->setStyleSheet(
+        "QPushButton { background: #F1F5F9; color: #334155; border: 1px solid #CBD5E1; "
+        "border-radius: 8px; padding: 6px 12px; font-size: 12px; font-weight: 600; }"
+        "QPushButton:hover { background: #E2E8F0; }");
+    auto* applyBtn = new QPushButton("Apply", &dlg);
+    applyBtn->setCursor(Qt::PointingHandCursor);
+    applyBtn->setDefault(true);
+    applyBtn->setStyleSheet(
+        "QPushButton { background: #2563EB; color: #FFFFFF; border: none; "
+        "border-radius: 8px; padding: 6px 16px; font-size: 12px; font-weight: 700; }"
+        "QPushButton:hover { background: #1D4ED8; }");
+    QObject::connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+    QObject::connect(applyBtn, &QPushButton::clicked, &dlg, [&]() {
+        res.accepted = true;
+        dlg.accept();
+    });
+    btnRow->addStretch(1);
+    btnRow->addWidget(cancelBtn);
+    btnRow->addWidget(applyBtn);
+    outer->addLayout(btnRow);
+
+    refreshDots();
+    dlg.adjustSize();
+
+    // Anchor cleanly right near the floating selection bar button, clamped inside parent window!
+    QPoint pos = anchorBtn ? anchorBtn->mapToGlobal(QPoint(0, anchorBtn->height() + 8)) : QPoint(100, 100);
+    if (parentWindow) {
+        const QPoint topLeft = parentWindow->mapToGlobal(QPoint(0, 0));
+        const QRect bounds(topLeft, parentWindow->size());
+        if (pos.y() + dlg.height() > bounds.bottom() - 10 && anchorBtn) {
+            pos.setY(anchorBtn->mapToGlobal(QPoint(0, 0)).y() - dlg.height() - 8);
+        }
+        pos.setX(std::clamp(pos.x(), bounds.left() + 10, std::max(bounds.left() + 10, bounds.right() - dlg.width() - 10)));
+        pos.setY(std::clamp(pos.y(), bounds.top() + 10, std::max(bounds.top() + 10, bounds.bottom() - dlg.height() - 10)));
+    }
+    dlg.move(pos);
+    dlg.exec();
+    return res;
 }
 
 bool askCustomPageSize(QWidget* parent, qreal curW, qreal curH, qreal& outW, qreal& outH) {

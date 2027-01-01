@@ -909,6 +909,9 @@ FolderCustomizeResult runFolderDialog(QWidget* parent, const QString& windowTitl
 void clearLayout(QLayout* lay) {
     if (!lay) return;
     while (QLayoutItem* item = lay->takeAt(0)) {
+        if (QLayout* childLay = item->layout()) {
+            clearLayout(childLay);
+        }
         if (QWidget* w = item->widget()) {
             w->hide();
             w->deleteLater();
@@ -1048,6 +1051,26 @@ void LibraryView::buildUi() {
     m_recentBtn->setStyleSheet(navBtnStyle);
     connect(m_recentBtn, &QPushButton::clicked, this, &LibraryView::selectRecent);
     sideLay->addWidget(m_recentBtn);
+
+    m_trashBtn = new QPushButton("Trash", sidebar);
+    m_trashBtn->setCheckable(true);
+    m_trashBtn->setCursor(Qt::PointingHandCursor);
+    m_trashBtn->setFocusPolicy(Qt::NoFocus);
+    m_trashBtn->setStyleSheet(
+        "QPushButton {"
+        "  text-align: left;"
+        "  padding: 9px 12px;"
+        "  border-radius: 10px;"
+        "  border: none;"
+        "  font-size: 13px;"
+        "  font-weight: 600;"
+        "  color: #475569;"
+        "  background: transparent;"
+        "}"
+        "QPushButton:hover { background-color: #FEF2F2; color: #B91C1C; }"
+        "QPushButton:checked { background-color: #FEE2E2; color: #DC2626; font-weight: 700; }");
+    connect(m_trashBtn, &QPushButton::clicked, this, &LibraryView::selectTrash);
+    sideLay->addWidget(m_trashBtn);
 
     auto* divLine = new QFrame(sidebar);
     divLine->setFixedHeight(1);
@@ -1310,6 +1333,25 @@ void LibraryView::buildUi() {
     });
     hLay->addWidget(m_newNoteBtn);
 
+    m_emptyTrashBtn = new QPushButton("Empty Trash", headerBar);
+    m_emptyTrashBtn->setCursor(Qt::PointingHandCursor);
+    m_emptyTrashBtn->setFocusPolicy(Qt::NoFocus);
+    m_emptyTrashBtn->setStyleSheet(
+        "QPushButton {"
+        "  background-color: #DC2626;"
+        "  color: #FFFFFF;"
+        "  border: none;"
+        "  border-radius: 18px;"
+        "  padding: 8px 16px;"
+        "  font-size: 13px;"
+        "  font-weight: 700;"
+        "}"
+        "QPushButton:hover { background-color: #B91C1C; }"
+        "QPushButton:disabled { background-color: #FCA5A5; }");
+    connect(m_emptyTrashBtn, &QPushButton::clicked, this, &LibraryView::handleEmptyTrash);
+    m_emptyTrashBtn->hide();
+    hLay->addWidget(m_emptyTrashBtn);
+
     m_fullscreenBtn = new QPushButton(headerBar);
     m_fullscreenBtn->setFixedSize(36, 36);
     m_fullscreenBtn->setIconSize(QSize(20, 20));
@@ -1344,7 +1386,18 @@ void LibraryView::buildUi() {
     m_shelfHost->setStyleSheet("background-color: #F8FAFC;");
     m_shelfLayout = new QVBoxLayout(m_shelfHost);
     m_shelfLayout->setContentsMargins(26, 22, 26, 32);
-    m_shelfLayout->setSpacing(26);
+    m_shelfLayout->setSpacing(22);
+
+    // Trash Info Banner (visible only in Trash view)
+    m_trashBanner = new QLabel(
+        "Items in Trash can be restored to their original folder or permanently deleted. Click any item to Restore or Delete Permanently.",
+        m_shelfHost);
+    m_trashBanner->setWordWrap(true);
+    m_trashBanner->setStyleSheet(
+        "background-color: #FEF2F2; color: #991B1B; border: 1px solid #FECACA; "
+        "border-radius: 10px; padding: 10px 14px; font-size: 12.5px; font-weight: 600;");
+    m_trashBanner->hide();
+    m_shelfLayout->addWidget(m_trashBanner);
 
     // 1) Folders Shelf Section
     m_foldersSection = new QWidget(m_shelfHost);
@@ -1357,19 +1410,19 @@ void LibraryView::buildUi() {
     auto* fLbl = new QLabel("FOLDERS", m_foldersSection);
     fLbl->setStyleSheet(
         "color: #94A3B8; font-size: 11px; font-weight: 800; letter-spacing: 0.8px; background: transparent;");
-    auto* fAddBtn = new QPushButton("+ New Folder", m_foldersSection);
-    fAddBtn->setCursor(Qt::PointingHandCursor);
-    fAddBtn->setFocusPolicy(Qt::NoFocus);
-    fAddBtn->setStyleSheet(
+    m_foldersAddBtn = new QPushButton("+ New Folder", m_foldersSection);
+    m_foldersAddBtn->setCursor(Qt::PointingHandCursor);
+    m_foldersAddBtn->setFocusPolicy(Qt::NoFocus);
+    m_foldersAddBtn->setStyleSheet(
         "QPushButton { background: transparent; color: #2563EB; border: none; "
         "font-size: 12px; font-weight: 700; padding: 2px 6px; border-radius: 6px; }"
         "QPushButton:hover { background: #EFF6FF; }");
-    connect(fAddBtn, &QPushButton::clicked, this, [this]() {
+    connect(m_foldersAddBtn, &QPushButton::clicked, this, [this]() {
         createFolderIn(activeTargetFolder());
     });
     fHeader->addWidget(fLbl);
     fHeader->addStretch(1);
-    fHeader->addWidget(fAddBtn);
+    fHeader->addWidget(m_foldersAddBtn);
     fSecLay->addLayout(fHeader);
 
     m_foldersGrid = new QGridLayout();
@@ -1448,6 +1501,9 @@ void LibraryView::refresh() {
     m_totalNoteCount = NoteStorage::listNotes(root, true).size();
     m_allNotesBtn->setText(QString("All Notes   (%1)").arg(m_totalNoteCount));
 
+    m_trashCount = NoteStorage::listTrashItems(root).size();
+    m_trashBtn->setText(m_trashCount > 0 ? QString("Trash   (%1)").arg(m_trashCount) : "Trash");
+
     updateSyncUi();
     rebuildFolderTree();
     updateSidebarSelectionVisuals();
@@ -1496,8 +1552,24 @@ void LibraryView::populateFolderSubtree(QTreeWidgetItem* parentItem, const QStri
 void LibraryView::reloadContent() {
     const QString root = QDir::cleanPath(m_settings->storageRoot());
     m_loadedFolders.clear();
+    m_loadedNotes.clear();
+    m_loadedTrash.clear();
 
-    if (m_filter == ViewFilter::AllNotes) {
+    const bool inTrash = (m_filter == ViewFilter::Trash);
+    m_importPdfBtn->setVisible(!inTrash);
+    m_newNoteBtn->setVisible(!inTrash);
+    m_emptyTrashBtn->setVisible(inTrash);
+    m_trashBanner->setVisible(inTrash);
+    m_foldersAddBtn->setVisible(!inTrash);
+
+    if (inTrash) {
+        m_loadedTrash = NoteStorage::listTrashItems(root);
+        m_trashCount = m_loadedTrash.size();
+        m_trashBtn->setText(m_trashCount > 0 ? QString("Trash   (%1)").arg(m_trashCount) : "Trash");
+        m_emptyTrashBtn->setEnabled(!m_loadedTrash.isEmpty());
+        m_trashBanner->setVisible(!m_loadedTrash.isEmpty());
+        m_notesSectionLabel->setText("TRASHED NOTEBOOKS");
+    } else if (m_filter == ViewFilter::AllNotes) {
         const QStringList topSubs = NoteStorage::listSubfolders(root);
         for (const QString& sub : topSubs) {
             m_loadedFolders.append(NoteStorage::readFolderMeta(sub));
@@ -1559,6 +1631,10 @@ void LibraryView::rebuildBreadcrumbs() {
         makeCrumb("Recent", true, nullptr);
         return;
     }
+    if (m_filter == ViewFilter::Trash) {
+        makeCrumb("Trash", true, nullptr);
+        return;
+    }
 
     const QString root = QDir::cleanPath(m_settings->storageRoot());
     const QString target = activeTargetFolder();
@@ -1586,6 +1662,7 @@ void LibraryView::rebuildBreadcrumbs() {
 void LibraryView::updateSidebarSelectionVisuals() {
     m_allNotesBtn->setChecked(m_filter == ViewFilter::AllNotes);
     m_recentBtn->setChecked(m_filter == ViewFilter::Recent);
+    m_trashBtn->setChecked(m_filter == ViewFilter::Trash);
     if (m_filter != ViewFilter::Folder) {
         m_folderTree->clearSelection();
     }
@@ -1605,6 +1682,13 @@ void LibraryView::selectRecent() {
     reloadContent();
 }
 
+void LibraryView::selectTrash() {
+    m_filter = ViewFilter::Trash;
+    m_selectedFolder.clear();
+    updateSidebarSelectionVisuals();
+    reloadContent();
+}
+
 void LibraryView::selectFolder(const QString& folderPath) {
     m_filter = ViewFilter::Folder;
     m_selectedFolder = QDir::cleanPath(folderPath);
@@ -1615,6 +1699,95 @@ void LibraryView::selectFolder(const QString& folderPath) {
 
 void LibraryView::relayoutShelf() {
     const QString query = m_searchEdit ? m_searchEdit->text().trimmed() : QString();
+    const int availW = std::max(kCardColWidth + 48, m_scrollArea->viewport()->width() - 52);
+    const int cols = std::max(1, (availW + kCardGap) / (kCardColWidth + kCardGap));
+    m_lastColumnCount = cols;
+
+    clearLayout(m_foldersGrid);
+    clearLayout(m_notesGrid);
+
+    // ─── Special Trash View layout ───────────────────────────────────────────
+    if (m_filter == ViewFilter::Trash) {
+        QList<NoteStorage::TrashedItem> trashFolders;
+        QList<NoteStorage::TrashedItem> trashNotes;
+        for (const auto& it : m_loadedTrash) {
+            const QString label = it.isFolder ? it.folderMeta.name : it.noteSummary.title;
+            if (!query.isEmpty() && !label.contains(query, Qt::CaseInsensitive)) {
+                continue;
+            }
+            if (it.isFolder) {
+                trashFolders.append(it);
+            } else {
+                trashNotes.append(it);
+            }
+        }
+
+        const int totalVis = trashFolders.size() + trashNotes.size();
+        m_countLabel->setText(totalVis == 1 ? "1 item" : QString("%1 items").arg(totalVis));
+
+        auto showTrashMenu = [this](const NoteStorage::TrashedItem& item, const QPoint& globalPos) {
+            QMenu menu(this);
+            QAction* restoreAct = menu.addAction("Restore");
+            menu.addSeparator();
+            QAction* permDelAct = menu.addAction("Delete Permanently…");
+            QAction* chosen = menu.exec(globalPos);
+            if (chosen == restoreAct) {
+                handleRestoreTrashItem(item);
+            } else if (chosen == permDelAct) {
+                handlePermanentDeleteTrashItem(item);
+            }
+        };
+
+        m_foldersSection->setVisible(!trashFolders.isEmpty());
+        for (int i = 0; i < trashFolders.size(); ++i) {
+            const NoteStorage::TrashedItem item = trashFolders[i];
+            auto* card = new FolderCardWidget(
+                item.folderMeta,
+                [showTrashMenu, item]() { showTrashMenu(item, QCursor::pos()); },
+                [showTrashMenu, item](const QPoint& gp) { showTrashMenu(item, gp); },
+                nullptr,
+                m_foldersSection);
+            m_foldersGrid->addWidget(card, i / cols, i % cols);
+        }
+
+        m_notesSection->setVisible(!trashNotes.isEmpty());
+        for (int i = 0; i < trashNotes.size(); ++i) {
+            const NoteStorage::TrashedItem item = trashNotes[i];
+            auto* card = new NoteCardWidget(
+                item.noteSummary,
+                [showTrashMenu, item]() { showTrashMenu(item, QCursor::pos()); },
+                [showTrashMenu, item](const QPoint& gp) { showTrashMenu(item, gp); },
+                m_notesSection);
+            m_notesGrid->addWidget(card, i / cols, i % cols);
+        }
+
+        if (trashFolders.isEmpty() && trashNotes.isEmpty()) {
+            if (m_emptyStateHost->layout()) {
+                clearLayout(m_emptyStateHost->layout());
+                delete m_emptyStateHost->layout();
+            }
+            auto* lay = new QVBoxLayout(m_emptyStateHost);
+            lay->setContentsMargins(0, 72, 0, 40);
+            lay->setSpacing(10);
+            lay->setAlignment(Qt::AlignCenter);
+            auto* title = new QLabel(
+                query.isEmpty() ? "Trash is empty" : "No trashed items match your search",
+                m_emptyStateHost);
+            title->setStyleSheet("color: #1E293B; font-size: 17px; font-weight: 800; background: transparent;");
+            title->setAlignment(Qt::AlignCenter);
+            lay->addWidget(title);
+            auto* sub = new QLabel(
+                "Deleted folders and notes appear here so you can restore them or permanently delete them.",
+                m_emptyStateHost);
+            sub->setStyleSheet("color: #64748B; font-size: 13px; background: transparent;");
+            sub->setAlignment(Qt::AlignCenter);
+            lay->addWidget(sub);
+            m_emptyStateHost->show();
+        } else {
+            m_emptyStateHost->hide();
+        }
+        return;
+    }
 
     QList<NoteStorage::FolderMeta> visFolders;
     for (const auto& f : m_loadedFolders) {
@@ -1638,13 +1811,6 @@ void LibraryView::relayoutShelf() {
     }
     countParts << (visNotes.size() == 1 ? "1 note" : QString("%1 notes").arg(visNotes.size()));
     m_countLabel->setText(countParts.join(" · "));
-
-    const int availW = std::max(kCardColWidth + 48, m_scrollArea->viewport()->width() - 52);
-    const int cols = std::max(1, (availW + kCardGap) / (kCardColWidth + kCardGap));
-    m_lastColumnCount = cols;
-
-    clearLayout(m_foldersGrid);
-    clearLayout(m_notesGrid);
 
     // Populate Folder Cards section
     const bool showFolders = !visFolders.isEmpty();
@@ -1814,7 +1980,7 @@ void LibraryView::relayoutShelf() {
 
 void LibraryView::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
-    if (m_scrollArea && (!m_loadedFolders.isEmpty() || !m_loadedNotes.isEmpty())) {
+    if (m_scrollArea && (!m_loadedFolders.isEmpty() || !m_loadedNotes.isEmpty() || !m_loadedTrash.isEmpty())) {
         const int availW = std::max(kCardColWidth + 48, m_scrollArea->viewport()->width() - 52);
         const int cols = std::max(1, (availW + kCardGap) / (kCardColWidth + kCardGap));
         if (cols != m_lastColumnCount) {
@@ -1916,25 +2082,80 @@ void LibraryView::renameFolder(const QString& folderPath) {
 void LibraryView::deleteFolder(const QString& folderPath) {
     const QString name = QFileInfo(folderPath).fileName();
     const auto ans = QMessageBox::question(
-        this, "Delete Folder",
-        QString("Move folder \"%1\" and all notes inside it to the Recycle Bin?").arg(name),
+        this, "Move Folder to Trash",
+        QString("Move folder \"%1\" and all notes inside it to Trash?\n\nYou can restore or permanently delete it from Trash in the sidebar.").arg(name),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
     if (ans != QMessageBox::Yes) {
         return;
     }
     QString err;
-    if (!NoteStorage::deleteFolder(folderPath, &err)) {
+    if (!NoteStorage::moveFolderToAppTrash(m_settings->storageRoot(), folderPath, &err)) {
         QMessageBox::warning(
             this, "Delete Folder",
             err.isEmpty()
-                ? "Could not delete the folder."
-                : QString("Could not delete the folder:\n%1").arg(err));
+                ? "Could not move the folder to Trash."
+                : QString("Could not move the folder to Trash:\n%1").arg(err));
         return;
     }
     if (m_filter == ViewFilter::Folder &&
         QDir::cleanPath(m_selectedFolder).startsWith(QDir::cleanPath(folderPath))) {
         m_filter = ViewFilter::AllNotes;
         m_selectedFolder.clear();
+    }
+    refresh();
+}
+
+void LibraryView::handleRestoreTrashItem(const NoteStorage::TrashedItem& item) {
+    QString err;
+    if (!NoteStorage::restoreTrashItem(m_settings->storageRoot(), item, &err)) {
+        QMessageBox::warning(
+            this, "Restore",
+            err.isEmpty() ? "Could not restore the item from Trash."
+                          : QString("Could not restore the item:\n%1").arg(err));
+        return;
+    }
+    refresh();
+}
+
+void LibraryView::handlePermanentDeleteTrashItem(const NoteStorage::TrashedItem& item) {
+    const QString label = item.isFolder ? item.folderMeta.name : item.noteSummary.title;
+    const auto ans = QMessageBox::question(
+        this, "Delete Permanently",
+        QString("Permanently delete \"%1\"?\n\nThis cannot be undone.").arg(label),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    if (ans != QMessageBox::Yes) {
+        return;
+    }
+    QString err;
+    if (!NoteStorage::permanentlyDeleteTrashItem(item, &err)) {
+        QMessageBox::warning(
+            this, "Delete Permanently",
+            err.isEmpty() ? "Could not permanently delete the item."
+                          : QString("Could not permanently delete the item:\n%1").arg(err));
+        return;
+    }
+    refresh();
+}
+
+void LibraryView::handleEmptyTrash() {
+    if (m_loadedTrash.isEmpty()) {
+        return;
+    }
+    const auto ans = QMessageBox::question(
+        this, "Empty Trash",
+        QString("Permanently delete all %1 item%2 in Trash?\n\nThis cannot be undone.")
+            .arg(m_loadedTrash.size())
+            .arg(m_loadedTrash.size() == 1 ? "" : "s"),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    if (ans != QMessageBox::Yes) {
+        return;
+    }
+    QString err;
+    if (!NoteStorage::emptyAppTrash(m_settings->storageRoot(), &err)) {
+        QMessageBox::warning(
+            this, "Empty Trash",
+            err.isEmpty() ? "Could not empty Trash completely."
+                          : QString("Could not empty Trash completely:\n%1").arg(err));
     }
     refresh();
 }
@@ -2340,19 +2561,19 @@ void LibraryView::handleMoveNote(const NoteStorage::NoteSummary& summary) {
 
 void LibraryView::handleDeleteNote(const NoteStorage::NoteSummary& summary) {
     const auto ans = QMessageBox::question(
-        this, "Delete Note",
-        QString("Move \"%1\" to the Recycle Bin?").arg(summary.title),
+        this, "Move Note to Trash",
+        QString("Move \"%1\" to Trash?\n\nYou can restore or permanently delete it from Trash in the sidebar.").arg(summary.title),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
     if (ans != QMessageBox::Yes) {
         return;
     }
     QString err;
-    if (!NoteStorage::deleteNoteFile(summary.filePath, &err)) {
+    if (!NoteStorage::moveNoteToAppTrash(m_settings->storageRoot(), summary.filePath, &err)) {
         QMessageBox::warning(
             this, "Delete Note",
             err.isEmpty()
-                ? "Could not delete the note file."
-                : QString("Could not delete the note file:\n%1").arg(err));
+                ? "Could not move the note to Trash."
+                : QString("Could not move the note to Trash:\n%1").arg(err));
         return;
     }
     refresh();

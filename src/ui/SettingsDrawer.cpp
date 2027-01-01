@@ -189,9 +189,25 @@ SettingsDrawer::SettingsDrawer(Canvas* canvas, AppSettings* settings, QWidget* p
     dirLay->addWidget(dirSummary);
     layout->addWidget(dirBox);
 
-    auto syncDirUi = [this, dirBox, blockTopBtn, blockBottomBtn, blockLeftBtn, blockRightBtn, dirSummary]() {
+    // Manage Pages button (visible whenever in finite A4 / Custom page mode)
+    auto* managePagesBtn = new QPushButton("Manage Pages…", content);
+    managePagesBtn->setCursor(Qt::PointingHandCursor);
+    managePagesBtn->setStyleSheet(
+        "QPushButton { background: #EFF6FF; color: #1D4ED8; border: 1px solid #93C5FD; "
+        "border-radius: 8px; padding: 7px 10px; font-size: 12.5px; font-weight: 700; }"
+        "QPushButton:hover { background: #DBEAFE; border-color: #2563EB; }");
+    connect(managePagesBtn, &QPushButton::clicked, this, &SettingsDrawer::managePagesRequested);
+    layout->addWidget(managePagesBtn);
+
+    auto syncDirUi = [this, dirBox, blockTopBtn, blockBottomBtn, blockLeftBtn, blockRightBtn, dirSummary, managePagesBtn]() {
         const bool inf = m_canvas->isInfiniteMode();
         dirBox->setVisible(inf);
+        managePagesBtn->setVisible(m_canvas->isFinitePageMode());
+        if (m_canvas->isFinitePageMode()) {
+            const int n = m_canvas->pageCount();
+            managePagesBtn->setText(n == 1 ? "Manage Pages (1 page)…"
+                                           : QString("Manage Pages (%1 pages)…").arg(n));
+        }
         if (!inf) return;
         const InfiniteLock lk = m_canvas->infiniteLock();
         blockTopBtn->blockSignals(true);
@@ -258,7 +274,7 @@ SettingsDrawer::SettingsDrawer(Canvas* canvas, AppSettings* settings, QWidget* p
         syncDirUi();
     });
 
-    layout->addWidget(new QLabel("Pattern:", content));
+    layout->addWidget(new QLabel("Default Pattern (All Pages):", content));
     auto* patternBox = new QComboBox(content);
     patternBox->addItem("Lined");
     patternBox->addItem("Grid");
@@ -275,6 +291,123 @@ SettingsDrawer::SettingsDrawer(Canvas* canvas, AppSettings* settings, QWidget* p
         case 3: m_canvas->setPaperPattern(PaperPattern::Blank); break;
         default: break;
         }
+    });
+
+    // --- Single-Page Layout Override (visible in finite A4 / Custom page mode) ---
+    auto* curPageBox = new QFrame(content);
+    curPageBox->setStyleSheet(
+        "QFrame { background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 9px; }");
+    auto* curPageLay = new QVBoxLayout(curPageBox);
+    curPageLay->setContentsMargins(10, 8, 10, 9);
+    curPageLay->setSpacing(6);
+
+    auto* curPageHdrRow = new QHBoxLayout();
+    curPageHdrRow->setContentsMargins(0, 0, 0, 0);
+    auto* curPageLbl = new QLabel("This Page (Page 1):", curPageBox);
+    curPageLbl->setStyleSheet("font-size: 12px; font-weight: 700; color: #1E293B; border: none; background: transparent;");
+    auto* resetPageBtn = new QPushButton("Reset", curPageBox);
+    resetPageBtn->setCursor(Qt::PointingHandCursor);
+    resetPageBtn->setFocusPolicy(Qt::NoFocus);
+    resetPageBtn->setFixedHeight(22);
+    resetPageBtn->setStyleSheet(
+        "QPushButton { background: transparent; color: #2563EB; border: none; "
+        "font-size: 11px; font-weight: 700; padding: 0px 4px; }"
+        "QPushButton:hover { text-decoration: underline; }");
+    curPageHdrRow->addWidget(curPageLbl, 1);
+    curPageHdrRow->addWidget(resetPageBtn);
+    curPageLay->addLayout(curPageHdrRow);
+
+    auto* curPagePatBox = new QComboBox(curPageBox);
+    curPagePatBox->addItem("Match All Pages (Default)");
+    curPagePatBox->addItem("Blank (White)");
+    curPagePatBox->addItem("Blank");
+    curPagePatBox->addItem("Grid");
+    curPagePatBox->addItem("Lined");
+    curPagePatBox->addItem("Dotted");
+    curPageLay->addWidget(curPagePatBox);
+
+    auto* curPageColorRow = new QHBoxLayout();
+    curPageColorRow->setContentsMargins(0, 0, 0, 0);
+    auto* curPageColorLbl = new QLabel("This Page Color:", curPageBox);
+    curPageColorLbl->setStyleSheet("font-size: 11.5px; color: #475569; border: none; background: transparent;");
+    auto* curPageColorBtn = new QPushButton(curPageBox);
+    curPageColorBtn->setFixedSize(42, 22);
+    curPageColorBtn->setCursor(Qt::PointingHandCursor);
+    curPageColorBtn->setToolTip("Set paper background color for only the current page");
+    curPageColorRow->addWidget(curPageColorLbl, 1);
+    curPageColorRow->addWidget(curPageColorBtn);
+    curPageLay->addLayout(curPageColorRow);
+    layout->addWidget(curPageBox);
+
+    auto styleCurPageSwatch = [curPageColorBtn](const QColor& c) {
+        curPageColorBtn->setStyleSheet(
+            QString("QPushButton { background: %1; border: 1.5px solid #94A3B8; "
+                    "border-radius: 6px; padding: 0px; }"
+                    "QPushButton:hover { border-color: #2563EB; }").arg(c.name()));
+    };
+
+    m_syncPageOverrideUi = [this, curPageBox, curPageLbl, resetPageBtn, curPagePatBox, styleCurPageSwatch]() {
+        const bool finite = m_canvas->isFinitePageMode();
+        curPageBox->setVisible(finite);
+        if (!finite) return;
+        const int pIdx = m_canvas->currentVisiblePageIndex();
+        curPageLbl->setText(QString("This Page (Page %1):").arg(pIdx + 1));
+        const PageStyleOverride ov = m_canvas->pageStyleOverride(pIdx);
+        resetPageBtn->setVisible(!ov.isDefault());
+        styleCurPageSwatch(m_canvas->pageBgColorFor(pIdx));
+
+        int comboIdx = 0;
+        if (ov.hasPattern) {
+            if (ov.pattern == PaperPattern::Blank && ov.hasBgColor && ov.bgColor == QColor("#FFFFFF")) {
+                comboIdx = 1;
+            } else if (ov.pattern == PaperPattern::Blank) {
+                comboIdx = 2;
+            } else if (ov.pattern == PaperPattern::Grid) {
+                comboIdx = 3;
+            } else if (ov.pattern == PaperPattern::Lined) {
+                comboIdx = 4;
+            } else if (ov.pattern == PaperPattern::Dotted) {
+                comboIdx = 5;
+            }
+        }
+        curPagePatBox->blockSignals(true);
+        curPagePatBox->setCurrentIndex(comboIdx);
+        curPagePatBox->blockSignals(false);
+    };
+    m_syncPageOverrideUi();
+
+    connect(curPagePatBox, &QComboBox::activated, this, [this](int idx) {
+        const int pIdx = m_canvas->currentVisiblePageIndex();
+        if (idx == 0) {
+            m_canvas->resetPageStyleToDefault(pIdx, true);
+        } else if (idx == 1) {
+            PageStyleOverride s;
+            s.hasPattern = true;
+            s.pattern = PaperPattern::Blank;
+            s.hasBgColor = true;
+            s.bgColor = QColor("#FFFFFF");
+            m_canvas->setPageStyle(pIdx, s, true);
+        } else if (idx == 2) {
+            m_canvas->setPagePattern(pIdx, PaperPattern::Blank, true);
+        } else if (idx == 3) {
+            m_canvas->setPagePattern(pIdx, PaperPattern::Grid, true);
+        } else if (idx == 4) {
+            m_canvas->setPagePattern(pIdx, PaperPattern::Lined, true);
+        } else if (idx == 5) {
+            m_canvas->setPagePattern(pIdx, PaperPattern::Dotted, true);
+        }
+    });
+    connect(curPageColorBtn, &QPushButton::clicked, this, [this]() {
+        const int pIdx = m_canvas->currentVisiblePageIndex();
+        const QColor chosen = QColorDialog::getColor(
+            m_canvas->pageBgColorFor(pIdx), window(),
+            QString("Choose Paper Color for Page %1").arg(pIdx + 1));
+        if (chosen.isValid()) {
+            m_canvas->setPageBgColor(pIdx, chosen, true);
+        }
+    });
+    connect(resetPageBtn, &QPushButton::clicked, this, [this]() {
+        m_canvas->resetPageStyleToDefault(m_canvas->currentVisiblePageIndex(), true);
     });
 
     // --- Paper & Line/Grid Colors ---
@@ -376,6 +509,11 @@ SettingsDrawer::SettingsDrawer(Canvas* canvas, AppSettings* settings, QWidget* p
         m_settings->setPaperBgColor(m_canvas->paperBgColor());
         m_settings->setPatternColor(m_canvas->patternColor());
         syncDirUi();
+        if (m_syncPageOverrideUi) m_syncPageOverrideUi();
+    });
+    connect(m_canvas, &Canvas::pageCountChanged, this, [this, syncDirUi](int) {
+        syncDirUi();
+        if (m_syncPageOverrideUi) m_syncPageOverrideUi();
     });
 
     // --- EXPORT ---
@@ -575,5 +713,11 @@ void SettingsDrawer::populateActionBox(QComboBox* box, PenButtonAction current) 
             box->setCurrentIndex(i);
             break;
         }
+    }
+}
+
+void SettingsDrawer::refreshCurrentPageUi() {
+    if (m_syncPageOverrideUi) {
+        m_syncPageOverrideUi();
     }
 }

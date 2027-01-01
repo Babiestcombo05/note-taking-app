@@ -3,6 +3,7 @@
 #include "core/Types.h"
 
 #include <QFrame>
+#include <functional>
 
 class AppSettings;
 class Canvas;
@@ -17,10 +18,12 @@ class SettingsDrawer : public QFrame {
 
 public:
     SettingsDrawer(Canvas* canvas, AppSettings* settings, QWidget* parent = nullptr);
+    void refreshCurrentPageUi();
 
 signals:
     void barEdgeChanged(BarEdge edge);
     void exportNoteRequested();
+    void managePagesRequested();
     void closeRequested();
 
 private:
@@ -30,6 +33,7 @@ private:
     AppSettings* m_settings = nullptr;
 
     int m_lastPaperIndex = 0;
+    std::function<void()> m_syncPageOverrideUi;
     PenButtonBinding m_bindings[3];
     QPushButton* m_detectBtns[2] = {nullptr, nullptr};
     QLabel* m_bindLabels[2] = {nullptr, nullptr};

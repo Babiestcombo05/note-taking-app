@@ -11,6 +11,7 @@
 #include <QTimer>
 #include <QWidget>
 
+#include <functional>
 #include <vector>
 
 // Interactive drawing surface:
@@ -38,6 +39,27 @@ public:
     bool isInfiniteMode() const {
         return m_paperMode == PaperMode::Infinite || m_paperMode == PaperMode::HalfInfinite;
     }
+    bool isFinitePageMode() const {
+        return m_paperMode == PaperMode::A4 || m_paperMode == PaperMode::Custom;
+    }
+    int pageCount() const { return m_pageCount; }
+    int currentVisiblePageIndex() const;
+    PaperPattern pagePatternFor(int pageIndex) const;
+    QColor pageBgColorFor(int pageIndex) const;
+    QColor pagePatternColorFor(int pageIndex) const;
+    PageStyleOverride pageStyleOverride(int pageIndex) const;
+    QPixmap renderPageThumbnail(int pageIndex, const QSize& logicalSize) const;
+    QImage captureCurrentViewSnapshot(int maxDimPx = 1280);
+    QImage captureRegionSnapshot(const QRectF& worldRectMm, int maxDimPx = 1400) const;
+    QImage captureSelectionSnapshot(int maxDimPx = 1400) const;
+    const std::vector<AudioClip>& audioClips() const { return m_audioClips; }
+    const std::vector<AudioPin>& audioPins() const { return m_audioPins; }
+    void addAudioClip(const AudioClip& clip);
+    void removeAudioClip(const QString& clipId);
+    void addAudioPinForClip(const AudioClip& clip);
+    void removeAudioPin(const QString& pinId);
+    void setAudioRecordingContext(const QString& recId, std::function<qint64()> clockFn);
+    void setAudioReplayState(bool active, const QString& clipId, qint64 posMs, bool playing = true);
     ToolMode toolMode() const { return m_toolMode; }
     qreal pageWidthMm() const { return m_pageWidthMm; }
     qreal pageHeightMm() const { return m_pageHeightMm; }
@@ -60,6 +82,8 @@ public:
     bool canRedo() const { return !m_redoStack.empty(); }
     bool hasClipboard() const { return !m_clipboardStrokes.empty() || !m_clipboardImage.isNull(); }
     bool hasStrokeSelection() const { return !m_selectedIndices.empty(); }
+    QColor selectionSampleColor() const;
+    qreal selectionSampleWidthMm() const;
     std::vector<Stroke> selectedStrokesCopy() const;
     NoteDocument exportDocument(const QString& title) const;
     void loadDocument(const NoteDocument& doc);
@@ -93,7 +117,9 @@ public slots:
     void duplicateSelection();
     void pasteClipboard();
     void deleteSelection();
+    void setSelectionStyle(const QColor& color, qreal widthMm, bool applyColor, bool applyWidth);
     void insertSticker(const Sticker& sticker);
+    void insertGeometricShape(GeometricShapeKind kind, int customSides = 5);
     void showToastMessage(const QString& text);
     void insertImage(const QImage& image, const QString& toastLabel = "Image pasted");
     void insertPdfPages(std::shared_ptr<QPdfDocument> pdfDoc, int startPage, int endPage,
@@ -109,6 +135,17 @@ public slots:
     void setZoomLocked(bool locked);
     void goToCenter();
     void resetView();
+    void jumpToPage(int pageIndex);
+    void addPage();
+    void insertPageAfter(int pageIndex);
+    void insertBlankWhitePageAfter(int pageIndex);
+    void duplicatePage(int pageIndex);
+    void movePage(int fromIndex, int toIndex);
+    void deletePage(int pageIndex);
+    void setPagePattern(int pageIndex, PaperPattern pattern, bool recordUndo = true);
+    void setPageBgColor(int pageIndex, const QColor& color, bool recordUndo = true);
+    void setPageStyle(int pageIndex, const PageStyleOverride& style, bool recordUndo = true);
+    void resetPageStyleToDefault(int pageIndex, bool recordUndo = true);
     void setPenButtonBinding(int slot, int bindCode, PenButtonAction action);
     void setPenButtonToggleMode(bool toggle);
     void startDetectPenButton(int slot); // 0 cancels, 1 or 2 detects next button press
@@ -122,9 +159,12 @@ signals:
     void eraserPopupRequested();
     void penButtonDetected(int slot, int bindCode, const QString& label);
     void selectionUiChanged(bool showBar, const QRect& selectionScreenRect,
-                            bool hasSelection, bool hasStrokeSelection, bool hasClipboard);
+                            bool hasSelection, bool hasStrokeSelection,
+                            bool hasClipboard, bool canAskAi);
     void undoRedoStateChanged(bool canUndo, bool canRedo);
     void paperStyleChanged();
+    void pageCountChanged(int count);
+    void audioPinPlayRequested(const QString& clipId);
     void documentModified();
 
 protected:
@@ -156,11 +196,23 @@ private:
     void eraseRegionFromCache(const QRectF& erasedWorldMm);
     void resetInkCache();
 
+    // Cached 60 FPS audio replay layers & movable audio stickers.
+    void clearReplayCaches();
+    void ensureReplayCaches(const QPointF& origin, qreal ppm, qreal dpr, const QRectF& visWorld);
+    QRectF audioPinScreenRect(const AudioPin& pin, const QPointF& origin, qreal ppm,
+                              QRectF* outRemoveBtn = nullptr) const;
+    int hitTestAudioPin(const QPointF& screenPos, bool& hitRemoveBtn) const;
+    void drawAudioPins(QPainter& painter, const QPointF& origin, qreal ppm) const;
+
     // Undo / Redo + feedback toast.
     void pushAddStrokeUndo();
     void pushUndoSnapshot(std::vector<Stroke> snapshot);
     void pushPaperStyleUndo();
     void pushImagesUndo();
+    void pushPageEditUndo();
+    void maybeAutoAppendPage(const QRectF& touchedWorldMm);
+    qreal pageStrideMm() const { return m_pageHeightMm + kPageGapMm; }
+    int pageIndexForY(qreal yMm) const;
     void applyPaperStyleEntry(const UndoEntry& entry);
     void emitUndoRedoState();
     void showToast(const QString& text);
@@ -194,6 +246,9 @@ private:
     void beginSelectionRotate(const QPointF& worldPos);
     void continueSelectionRotate(const QPointF& worldPos);
     void endSelectionRotate();
+    void beginSelectionScale(int cornerIdx, const QPointF& worldPos);
+    void continueSelectionScale(const QPointF& worldPos);
+    void endSelectionScale();
     const Stroke* singleSelectedLine() const;
     void beginLineEndpointEdit(int endpointIdx, const QPointF& worldPos);
     void continueLineEndpointEdit(const QPointF& worldPos);
@@ -314,6 +369,7 @@ private:
     bool m_isSelectingLasso = false;
     bool m_isDraggingSelection = false;
     bool m_isRotatingSelection = false;
+    int m_scalingSelectionCorner = -1; // 0=TL, 1=TR, 2=BR, 3=BL proportional resize
     int m_editingLineEndpoint = -1; // -1 = none, 0 or 1 = dragging that endpoint of a selected straight line
     int m_editingRectCorner = -1;   // -1 = none, 0..3 = resizing that corner of a selected rectangle
     bool m_isRotatingRect = false;
@@ -324,10 +380,15 @@ private:
     qreal m_rotateStartAngleRad = 0.0;
     qreal m_rotateCurrentAngleDeg = 0.0;
     std::vector<Stroke> m_rotateOriginalStrokes;
+    QPointF m_scaleAnchorMm;
+    QPointF m_scaleOrigCornerMm;
+    qreal m_scaleCurrentFactor = 1.0;
+    std::vector<Stroke> m_scaleOriginalStrokes;
     std::vector<size_t> m_selectedIndices;
     std::vector<Stroke> m_draggingStrokes;
     std::vector<Stroke> m_clipboardStrokes;
     QRectF m_selectionBoundsMm;
+    QRectF m_lassoRegionMm; // Remembered lasso crop region (works for strokes, PDFs, & images!)
     bool m_showPasteBarAtAnchor = false;
     QPointF m_pasteAnchorWorldMm;
     bool m_lastSelBarVisible = false;
@@ -335,6 +396,7 @@ private:
     bool m_lastSelHasSelection = false;
     bool m_lastSelHasStrokes = false;
     bool m_lastSelHasClipboard = false;
+    bool m_lastSelCanAskAi = false;
 
     // Middle-mouse pan state.
     bool m_isMiddlePanning = false;
@@ -402,4 +464,38 @@ private:
     QTimer m_toastTimer;
     QImage m_noteCoverImage;
     InfiniteLock m_infiniteLock;
+    int m_pageCount = 1;
+    std::vector<PageStyleOverride> m_pageStyles;
+
+    // Synchronized audio recording & live ink replay state.
+    std::vector<AudioClip> m_audioClips;
+    std::vector<AudioPin> m_audioPins;
+    QString m_activeAudioRecId;
+    std::function<qint64()> m_audioRecClockFn;
+    bool m_audioReplayActive = false;
+    bool m_audioReplayPlaying = false;
+    QString m_audioReplayClipId;
+    qint64 m_audioReplayPosMs = 0;
+
+    // Two-layer HiDPI viewport caches for 60 FPS synchronized audio ink replay:
+    //   - m_replayBaseCache: non-clip strokes (100%) + clip strokes (16% ghost)
+    //   - m_replayRevealCache: completed clip strokes incrementally stamped at 100%
+    QPixmap m_replayBaseCache;
+    QPixmap m_replayRevealCache;
+    QString m_replayCacheClipId;
+    QSize m_replayCacheSize;
+    qreal m_replayCacheDpr = 0.0;
+    QPointF m_replayCacheOrigin;
+    qreal m_replayCachePpm = 0.0;
+    bool m_replayCacheDirty = true;
+    std::vector<size_t> m_replayClipStrokeIndices;
+    size_t m_replayStampedCursor = 0;
+    qint64 m_replayRevealWatermarkMs = -1;
+
+    // Movable Audio Sticker interaction state (pen, mouse & 1-finger touch).
+    int m_draggingAudioPinIndex = -1;
+    int m_audioPinTouchId = -1;
+    QPointF m_audioPinPressScreen;
+    QPointF m_audioPinDragStartMm;
+    bool m_audioPinMoved = false;
 };

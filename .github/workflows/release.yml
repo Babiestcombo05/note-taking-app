@@ -35,6 +35,7 @@ jobs:
             mingw-w64-ucrt-x86_64-qt6-base
             mingw-w64-ucrt-x86_64-qt6-pdf
             mingw-w64-ucrt-x86_64-qt6-svg
+            mingw-w64-ucrt-x86_64-qt6-multimedia
             mingw-w64-ucrt-x86_64-qt6-tools
 
       - name: Build and package NoteApp-Windows-x64.zip
@@ -61,8 +62,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             cmake ninja-build g++ \
-            qt6-base-dev qt6-pdf-dev qt6-svg-dev \
-            qt6-wayland libqt6svg6 libqt6pdf6 \
+            qt6-base-dev qt6-pdf-dev qt6-svg-dev qt6-multimedia-dev \
+            qt6-wayland libqt6svg6 libqt6pdf6 libqt6multimedia6 \
             libgl1-mesa-dev libfuse2t64 wget file
 
       - name: Configure and build Release

@@ -9,14 +9,18 @@
 #include <QString>
 #include <QTimer>
 
+class AudioManager;
 class Canvas;
+class LeftToolSidebar;
 class LibraryView;
 class QBoxLayout;
 class QCloseEvent;
+class QComboBox;
 class QFrame;
 class QLabel;
 class QPropertyAnimation;
 class QPushButton;
+class QSlider;
 class QStackedWidget;
 class QVBoxLayout;
 class SettingsDrawer;
@@ -35,8 +39,10 @@ protected:
 
 private:
     void buildFloatingPill();
+    void buildAudioBar();
     void buildSelectionBar();
     void buildCornerButtons();
+    void buildLeftToolRail();
     void buildPenStrip();
     void buildTrashOverlay();
     void startBadgeDrag(const QPoint& globalPos);
@@ -48,14 +54,20 @@ private:
     void applyPillLayout();
     void repositionOverlays();
     void updateSelectionBar(bool showBar, const QRect& selectionScreenRect,
-                            bool hasSelection, bool hasStrokeSelection, bool hasClipboard);
+                            bool hasSelection, bool hasStrokeSelection,
+                            bool hasClipboard, bool canAskAi);
+    void askAiAboutSelection();
+    void editSelectionStyle();
     void setDrawerOpen(bool open);
+    void setLeftSidebarOpen(bool open);
+    void refreshLeftRailIcons();
     void setFullScreenMode(bool full);
     void openPenPopup();
     void openMarkerPopup();
     void openEraserPopup();
     void openLaserPopup();
     void openStickerPicker();
+    void openShapePicker();
     void saveSelectionAsSticker();
     void openInsertMenu();
     void insertImageFromFile();
@@ -69,6 +81,16 @@ private:
     void saveCurrentNote();
     void returnToLibrary();
     void openExportDialog();
+    void openPageManager();
+    void updatePagesButton();
+    void toggleAudioBar();
+    void toggleAudioRecording();
+    void toggleAudioPlayback();
+    void stopAudioPlayback();
+    void pinSelectedAudioClip();
+    void handleAudioPinPlayRequested(const QString& clipId);
+    void deleteSelectedAudioClip();
+    void refreshAudioBarUi();
     void updateNoteTitleDisplay();
 
     AppSettings m_settings;
@@ -96,12 +118,31 @@ private:
     QPushButton* m_eraserBtn = nullptr;
     QPushButton* m_lassoBtn = nullptr;
     QPushButton* m_laserBtn = nullptr;
+    QPushButton* m_shapesBtn = nullptr;
     QPushButton* m_stickerBtn = nullptr;
+    QPushButton* m_audioBtn = nullptr;
+
+    // Synchronized Audio Recording & Ink Replay bar.
+    AudioManager* m_audioManager = nullptr;
+    QFrame* m_audioBar = nullptr;
+    QPushButton* m_audioRecBtn = nullptr;
+    QPushButton* m_audioPlayBtn = nullptr;
+    QPushButton* m_audioStopPlayBtn = nullptr;
+    QSlider* m_audioSlider = nullptr;
+    QLabel* m_audioTimeLabel = nullptr;
+    QPushButton* m_audioSpeedBtn = nullptr;
+    QComboBox* m_audioClipCombo = nullptr;
+    QPushButton* m_audioPinBtn = nullptr;
+    QPushButton* m_audioDelClipBtn = nullptr;
+    bool m_audioBarVisible = false;
+    bool m_audioSliderDragging = false;
 
     QFrame* m_selectionBar = nullptr;
     QPushButton* m_selCopyBtn = nullptr;
     QPushButton* m_selDupBtn = nullptr;
+    QPushButton* m_selStyleBtn = nullptr;
     QPushButton* m_selStickerBtn = nullptr;
+    QPushButton* m_selAskAiBtn = nullptr;
     QPushButton* m_selPasteBtn = nullptr;
     QPushButton* m_selDelBtn = nullptr;
 
@@ -126,6 +167,7 @@ private:
     QPushButton* m_undoBtn = nullptr;
     QPushButton* m_redoBtn = nullptr;
     QPushButton* m_noteTitleBtn = nullptr;
+    QPushButton* m_pagesBtn = nullptr;
     QPushButton* m_addBtn = nullptr;
     QPushButton* m_gearBtn = nullptr;
     QPushButton* m_fullscreenBtn = nullptr;
@@ -134,4 +176,12 @@ private:
     SettingsDrawer* m_settingsDrawer = nullptr;
     QPropertyAnimation* m_drawerAnim = nullptr;
     bool m_drawerOpen = false;
+
+    // Left-side Advanced Tools Dock Rail + Slide-out Sidebar (Calculator, AI, Timer...)
+    QFrame* m_leftRail = nullptr;
+    QPushButton* m_leftRailToggleBtn = nullptr;
+    QPushButton* m_leftRailToolBtns[3] = {nullptr, nullptr, nullptr};
+    LeftToolSidebar* m_leftSidebar = nullptr;
+    QPropertyAnimation* m_leftSidebarAnim = nullptr;
+    bool m_leftSidebarOpen = false;
 };

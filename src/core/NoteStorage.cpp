@@ -19,6 +19,7 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QThread>
+#include <QUuid>
 
 #include <algorithm>
 #include <cmath>
@@ -64,12 +65,20 @@ QJsonObject strokeToJson(const Stroke& s) {
             obj["ang"] = s.shapeAngleRad;
         }
     }
+    if (!s.audioRecordingId.isEmpty()) {
+        obj["aid"] = s.audioRecordingId;
+        obj["as"] = s.audioStartMs;
+        obj["ae"] = s.audioEndMs;
+    }
     QJsonArray pts;
     for (const StrokePoint& pt : s.points) {
         QJsonArray p;
         p.append(std::round(pt.pos.x() * 1000.0) / 1000.0);
         p.append(std::round(pt.pos.y() * 1000.0) / 1000.0);
         p.append(std::round(pt.pressure * 1000.0) / 1000.0);
+        if (pt.audioTimeMs >= 0) {
+            p.append(static_cast<double>(pt.audioTimeMs));
+        }
         pts.append(p);
     }
     obj["pts"] = pts;
@@ -92,13 +101,18 @@ Stroke strokeFromJson(const QJsonObject& obj) {
         s.shapeHalfH = obj["hh"].toDouble();
         s.shapeAngleRad = obj["ang"].toDouble();
     }
+    s.audioRecordingId = obj["aid"].toString();
+    s.audioStartMs = static_cast<qint64>(obj["as"].toDouble(-1.0));
+    s.audioEndMs = static_cast<qint64>(obj["ae"].toDouble(-1.0));
     const QJsonArray pts = obj["pts"].toArray();
     s.points.reserve(static_cast<size_t>(pts.size()));
     for (const QJsonValue& v : pts) {
         const QJsonArray p = v.toArray();
         if (p.size() >= 3) {
+            const qint64 tMs = (p.size() >= 4) ? static_cast<qint64>(p[3].toDouble(-1.0)) : -1;
             s.points.push_back(StrokePoint{QPointF(p[0].toDouble(), p[1].toDouble()),
-                                           std::clamp(p[2].toDouble(0.5), 0.0, 1.0)});
+                                           std::clamp(p[2].toDouble(0.5), 0.0, 1.0),
+                                           tMs});
         }
     }
     StrokeMath::recomputeBounds(s);
@@ -150,11 +164,49 @@ QString ensurePdfAssetInFolder(const QString& noteDirPath, const QString& source
     return assetRel;
 }
 
+QString ensureAudioAssetInFolder(const QString& noteDirPath, const QString& sourceAudioPath) {
+    if (sourceAudioPath.isEmpty()) {
+        return {};
+    }
+    QDir noteDir(noteDirPath);
+    QFileInfo srcInfo(sourceAudioPath);
+    if (!srcInfo.exists()) {
+        const QString resolved = noteDir.filePath(sourceAudioPath);
+        if (QFileInfo::exists(resolved)) {
+            return QDir::cleanPath(noteDir.relativeFilePath(resolved));
+        }
+        return {};
+    }
+    const QString assetsDirPath = noteDir.filePath(".assets");
+    QDir().mkpath(assetsDirPath);
+
+    const QString cleanSrc = QDir::cleanPath(srcInfo.absoluteFilePath());
+    const QString cleanAssets = QDir::cleanPath(QFileInfo(assetsDirPath).absoluteFilePath());
+    if (cleanSrc.startsWith(cleanAssets + "/", Qt::CaseInsensitive)) {
+        return ".assets/" + srcInfo.fileName();
+    }
+
+    const QString assetRel = ".assets/" + srcInfo.fileName();
+    const QString assetAbs = noteDir.filePath(assetRel);
+    if (!QFileInfo::exists(assetAbs)) {
+        QFile::copy(cleanSrc, assetAbs);
+    }
+    return assetRel;
+}
+
 QByteArray renderThumbnailPng(const NoteDocument& doc) {
     constexpr int w = 240;
     constexpr int h = 280;
     QImage img(w, h, QImage::Format_ARGB32_Premultiplied);
-    img.fill(doc.paperBgColor);
+    const bool finite0 = (doc.paperMode == PaperMode::A4 || doc.paperMode == PaperMode::Custom) &&
+                         !doc.pageStyles.empty();
+    const QColor thumbBg = (finite0 && doc.pageStyles[0].hasBgColor)
+                               ? doc.pageStyles[0].bgColor : doc.paperBgColor;
+    const PaperPattern thumbPat = (finite0 && doc.pageStyles[0].hasPattern)
+                                      ? doc.pageStyles[0].pattern : doc.paperPattern;
+    const QColor thumbPatCol = (finite0 && doc.pageStyles[0].hasPatternColor)
+                                   ? doc.pageStyles[0].patternColor : doc.patternColor;
+    img.fill(thumbBg);
 
     QPainter p(&img);
     p.setRenderHint(QPainter::Antialiasing, true);
@@ -189,8 +241,8 @@ QByteArray renderThumbnailPng(const NoteDocument& doc) {
     const qreal ppm = w / std::max(1.0, viewMm.width());
     const QPointF origin = -viewMm.topLeft() * ppm;
 
-    CanvasRenderer::drawPattern(p, PaperMode::Infinite, doc.paperPattern, origin, ppm,
-                                viewMm, doc.pageWidthMm, doc.pageHeightMm, false, doc.patternColor);
+    CanvasRenderer::drawPattern(p, PaperMode::Infinite, thumbPat, origin, ppm,
+                                viewMm, doc.pageWidthMm, doc.pageHeightMm, false, thumbPatCol);
 
     p.setRenderHint(QPainter::SmoothPixmapTransform, true);
     for (const CanvasImage& ci : doc.images) {
@@ -284,6 +336,21 @@ bool saveNote(const QString& filePath, const NoteDocument& doc) {
     root["paperPattern"] = static_cast<int>(doc.paperPattern);
     root["pageWidthMm"] = doc.pageWidthMm;
     root["pageHeightMm"] = doc.pageHeightMm;
+    root["pageCount"] = std::max(1, doc.pageCount);
+    QJsonArray pageStylesArr;
+    for (size_t i = 0; i < doc.pageStyles.size(); ++i) {
+        const PageStyleOverride& ov = doc.pageStyles[i];
+        if (ov.isDefault()) continue;
+        QJsonObject po;
+        po["p"] = static_cast<int>(i);
+        if (ov.hasPattern) po["pat"] = static_cast<int>(ov.pattern);
+        if (ov.hasBgColor) po["bg"] = ov.bgColor.name();
+        if (ov.hasPatternColor) po["pc"] = ov.patternColor.name();
+        pageStylesArr.append(po);
+    }
+    if (!pageStylesArr.isEmpty()) {
+        root["pageStyles"] = pageStylesArr;
+    }
     root["lockTop"] = doc.infiniteLock.blockTop;
     root["lockBottom"] = doc.infiniteLock.blockBottom;
     root["lockLeft"] = doc.infiniteLock.blockLeft;
@@ -335,6 +402,37 @@ bool saveNote(const QString& filePath, const NoteDocument& doc) {
     }
     root["images"] = imagesArr;
 
+    QJsonArray audioArr;
+    for (const AudioClip& clip : doc.audioClips) {
+        if (clip.id.isEmpty() || clip.filePath.isEmpty()) continue;
+        const QString rel = ensureAudioAssetInFolder(fi.absolutePath(), clip.filePath);
+        if (rel.isEmpty()) continue;
+        QJsonObject aObj;
+        aObj["id"] = clip.id;
+        aObj["title"] = clip.title;
+        aObj["asset"] = rel;
+        aObj["dur"] = static_cast<double>(clip.durationMs);
+        if (clip.createdAt.isValid()) {
+            aObj["createdAt"] = clip.createdAt.toUTC().toString(Qt::ISODate);
+        }
+        audioArr.append(aObj);
+    }
+    root["audioClips"] = audioArr;
+
+    QJsonArray pinsArr;
+    for (const AudioPin& pin : doc.audioPins) {
+        if (pin.id.isEmpty() || pin.clipId.isEmpty()) continue;
+        QJsonObject pObj;
+        pObj["id"] = pin.id;
+        pObj["cid"] = pin.clipId;
+        pObj["lbl"] = pin.label;
+        pObj["dur"] = static_cast<double>(pin.durationMs);
+        pObj["x"] = std::round(pin.posMm.x() * 100.0) / 100.0;
+        pObj["y"] = std::round(pin.posMm.y() * 100.0) / 100.0;
+        pinsArr.append(pObj);
+    }
+    root["audioPins"] = pinsArr;
+
     QSaveFile out(filePath);
     if (!out.open(QIODevice::WriteOnly)) {
         return false;
@@ -366,6 +464,36 @@ bool loadNote(const QString& filePath, NoteDocument& outDoc) {
     outDoc.paperPattern = static_cast<PaperPattern>(std::clamp(root["paperPattern"].toInt(1), 0, 3));
     outDoc.pageWidthMm = std::clamp(root["pageWidthMm"].toDouble(210.0), 50.0, 2000.0);
     outDoc.pageHeightMm = std::clamp(root["pageHeightMm"].toDouble(297.0), 50.0, 2000.0);
+    outDoc.pageCount = std::clamp(root["pageCount"].toInt(1), 1, 500);
+    outDoc.pageStyles.clear();
+    const QJsonArray pageStylesArr = root["pageStyles"].toArray();
+    for (const QJsonValue& v : pageStylesArr) {
+        const QJsonObject po = v.toObject();
+        const int pIdx = po["p"].toInt(-1);
+        if (pIdx < 0 || pIdx >= 500) continue;
+        if (static_cast<int>(outDoc.pageStyles.size()) <= pIdx) {
+            outDoc.pageStyles.resize(static_cast<size_t>(pIdx) + 1);
+        }
+        PageStyleOverride& ov = outDoc.pageStyles[static_cast<size_t>(pIdx)];
+        if (po.contains("pat")) {
+            ov.hasPattern = true;
+            ov.pattern = static_cast<PaperPattern>(std::clamp(po["pat"].toInt(1), 0, 3));
+        }
+        if (po.contains("bg")) {
+            const QColor c(po["bg"].toString());
+            if (c.isValid()) {
+                ov.hasBgColor = true;
+                ov.bgColor = c;
+            }
+        }
+        if (po.contains("pc")) {
+            const QColor c(po["pc"].toString());
+            if (c.isValid()) {
+                ov.hasPatternColor = true;
+                ov.patternColor = c;
+            }
+        }
+    }
     if (root.contains("lockTop") || root.contains("lockBottom") ||
         root.contains("lockLeft") || root.contains("lockRight")) {
         outDoc.infiniteLock.blockTop = root["lockTop"].toBool(false);
@@ -460,6 +588,38 @@ bool loadNote(const QString& filePath, NoteDocument& outDoc) {
                 outDoc.images.push_back(std::move(ci));
             }
         }
+    }
+
+    const QJsonArray audioArr = root["audioClips"].toArray();
+    for (const QJsonValue& v : audioArr) {
+        const QJsonObject obj = v.toObject();
+        const QString rel = obj["asset"].toString();
+        const QString id = obj["id"].toString();
+        if (rel.isEmpty() || id.isEmpty()) continue;
+        const QString absPath = QDir::cleanPath(noteDir.filePath(rel));
+        if (!QFileInfo::exists(absPath)) continue;
+        AudioClip clip;
+        clip.id = id;
+        clip.title = obj["title"].toString("Recording");
+        clip.filePath = absPath;
+        clip.durationMs = static_cast<qint64>(obj["dur"].toDouble(0.0));
+        clip.createdAt = QDateTime::fromString(obj["createdAt"].toString(), Qt::ISODate).toLocalTime();
+        outDoc.audioClips.push_back(std::move(clip));
+    }
+
+    const QJsonArray pinsArr = root["audioPins"].toArray();
+    for (const QJsonValue& v : pinsArr) {
+        const QJsonObject obj = v.toObject();
+        const QString id = obj["id"].toString();
+        const QString cid = obj["cid"].toString();
+        if (id.isEmpty() || cid.isEmpty()) continue;
+        AudioPin pin;
+        pin.id = id;
+        pin.clipId = cid;
+        pin.label = obj["lbl"].toString("Recording");
+        pin.durationMs = static_cast<qint64>(obj["dur"].toDouble(0.0));
+        pin.posMm = QPointF(obj["x"].toDouble(), obj["y"].toDouble());
+        outDoc.audioPins.push_back(std::move(pin));
     }
     return true;
 }
@@ -631,7 +791,8 @@ QList<NoteSummary> listNotes(const QString& folderPath, bool recursive) {
     QDirIterator it(folderPath, QStringList{"*" + QString(kNoteExtension)}, QDir::Files, flags);
     while (it.hasNext()) {
         const QString path = it.next();
-        if (path.contains("/.assets/") || path.contains("\\.assets\\")) {
+        if (path.contains("/.assets/") || path.contains("\\.assets\\") ||
+            path.contains("/.trash/") || path.contains("\\.trash\\")) {
             continue;
         }
         list.append(readNoteSummary(path));
@@ -852,15 +1013,11 @@ bool deleteFolder(const QString& folderPath, QString* outError) {
         return true;
     }
 #ifdef Q_OS_WIN
-    // 1) Try native Windows Shell delete to Recycle Bin (handles OneDrive & accented paths cleanly).
-    if (winShellDelete(folderPath, true) && !QDir(folderPath).exists()) {
-        return true;
-    }
-    // 2) Try direct Windows Shell delete (for cloud/virtual drives without a Recycle Bin).
+    // 1) Try direct Windows Shell delete (handles OneDrive & accented paths cleanly).
     if (winShellDelete(folderPath, false) && !QDir(folderPath).exists()) {
         return true;
     }
-    // 3) Pure Win32 bottom-up deleter (clears ReadOnly/Pinned/Hidden & closes all search handles!).
+    // 2) Pure Win32 bottom-up deleter (clears ReadOnly/Pinned/Hidden & closes all search handles!).
     std::wstring wpath = QDir::toNativeSeparators(QFileInfo(folderPath).absoluteFilePath()).toStdWString();
     while (wpath.size() > 3 && (wpath.back() == L'\\' || wpath.back() == L'/')) {
         wpath.pop_back();
@@ -872,9 +1029,6 @@ bool deleteFolder(const QString& folderPath, QString* outError) {
     if (outError) *outError = winErrorText(lastErr);
     return !QDir(folderPath).exists();
 #else
-    if (QFile::moveToTrash(folderPath)) {
-        return true;
-    }
     for (int attempt = 0; attempt < 3; ++attempt) {
         if (QDir(folderPath).removeRecursively()) {
             return true;
@@ -884,6 +1038,249 @@ bool deleteFolder(const QString& folderPath, QString* outError) {
     if (outError) *outError = "Could not delete folder.";
     return !QDir(folderPath).exists();
 #endif
+}
+
+namespace {
+constexpr const char* kTrashDirName = ".trash";
+constexpr const char* kTrashMetaFile = ".trash_meta.json";
+
+bool movePathRobust(const QString& srcPath, const QString& dstPath, bool isDir, QString* outError) {
+    QDir().mkpath(QFileInfo(dstPath).absolutePath());
+#ifdef Q_OS_WIN
+    const std::wstring wsrc = QDir::toNativeSeparators(QFileInfo(srcPath).absoluteFilePath()).toStdWString();
+    const std::wstring wdst = QDir::toNativeSeparators(QFileInfo(dstPath).absoluteFilePath()).toStdWString();
+    if (MoveFileExW(wsrc.c_str(), wdst.c_str(), MOVEFILE_COPY_ALLOWED)) {
+        return true;
+    }
+#else
+    if (QDir().rename(srcPath, dstPath)) {
+        return true;
+    }
+#endif
+    // Fallback for cloud drives that momentarily block direct directory renames: copy + delete!
+    if (isDir) {
+        QDir().mkpath(dstPath);
+        copyNotesTree(srcPath, dstPath);
+        if (!deleteFolder(srcPath, outError)) {
+            return false;
+        }
+        return true;
+    } else {
+        if (QFile::copy(srcPath, dstPath)) {
+            return deleteNoteFile(srcPath, outError);
+        }
+    }
+    if (outError && outError->isEmpty()) {
+        *outError = "Could not move item to Trash.";
+    }
+    return false;
+}
+
+QString computeRelativeParent(const QString& rootPath, const QString& itemPath) {
+    const QString cleanRoot = QDir::cleanPath(QFileInfo(rootPath).absoluteFilePath());
+    const QString parentAbs = QDir::cleanPath(QFileInfo(itemPath).absolutePath());
+    if (parentAbs.compare(cleanRoot, Qt::CaseInsensitive) == 0) {
+        return {};
+    }
+    const QString rel = QDir(cleanRoot).relativeFilePath(parentAbs);
+    return rel.startsWith("..") ? QString() : rel;
+}
+
+bool writeTrashMeta(const QString& entryDir, bool isFolder, const QString& itemName,
+                    const QString& originalRelParent) {
+    QJsonObject meta;
+    meta["kind"] = isFolder ? "folder" : "note";
+    meta["itemName"] = itemName;
+    meta["originalRelParent"] = originalRelParent;
+    meta["deletedAt"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+
+    QSaveFile out(QDir(entryDir).filePath(kTrashMetaFile));
+    if (!out.open(QIODevice::WriteOnly)) {
+        return false;
+    }
+    out.write(QJsonDocument(meta).toJson(QJsonDocument::Compact));
+    return out.commit();
+}
+} // namespace
+
+bool moveNoteToAppTrash(const QString& rootPath, const QString& filePath, QString* outError) {
+    const QFileInfo fi(filePath);
+    if (!fi.exists()) {
+        return true;
+    }
+    const QString trashRoot = QDir(rootPath).filePath(kTrashDirName);
+    const QString entryId = QString("%1_%2")
+                                .arg(QDateTime::currentMSecsSinceEpoch())
+                                .arg(QUuid::createUuid().toString(QUuid::Id128).left(8));
+    const QString entryDir = QDir(trashRoot).filePath(entryId);
+    if (!QDir().mkpath(entryDir)) {
+        if (outError) *outError = "Could not create Trash directory.";
+        return false;
+    }
+#ifdef Q_OS_WIN
+    SetFileAttributesW(QDir::toNativeSeparators(trashRoot).toStdWString().c_str(), FILE_ATTRIBUTE_HIDDEN);
+#endif
+
+    // Use moveNote so any referenced .assets/ PDFs travel cleanly into entryDir/.assets/ too!
+    QString movedPath;
+    if (!moveNote(filePath, entryDir, movedPath)) {
+        // Fallback direct file move if note JSON couldn't be parsed
+        movedPath = QDir(entryDir).filePath(fi.fileName());
+        if (!movePathRobust(filePath, movedPath, false, outError)) {
+            deleteFolder(entryDir);
+            return false;
+        }
+    }
+
+    writeTrashMeta(entryDir, false, QFileInfo(movedPath).fileName(),
+                   computeRelativeParent(rootPath, filePath));
+    return true;
+}
+
+bool moveFolderToAppTrash(const QString& rootPath, const QString& folderPath, QString* outError) {
+    const QFileInfo fi(folderPath);
+    if (!QDir(folderPath).exists()) {
+        return true;
+    }
+    const QString trashRoot = QDir(rootPath).filePath(kTrashDirName);
+    const QString entryId = QString("%1_%2")
+                                .arg(QDateTime::currentMSecsSinceEpoch())
+                                .arg(QUuid::createUuid().toString(QUuid::Id128).left(8));
+    const QString entryDir = QDir(trashRoot).filePath(entryId);
+    if (!QDir().mkpath(entryDir)) {
+        if (outError) *outError = "Could not create Trash directory.";
+        return false;
+    }
+#ifdef Q_OS_WIN
+    SetFileAttributesW(QDir::toNativeSeparators(trashRoot).toStdWString().c_str(), FILE_ATTRIBUTE_HIDDEN);
+#endif
+
+    const QString destFolder = QDir(entryDir).filePath(fi.fileName());
+    if (!movePathRobust(folderPath, destFolder, true, outError)) {
+        deleteFolder(entryDir);
+        return false;
+    }
+
+    writeTrashMeta(entryDir, true, fi.fileName(), computeRelativeParent(rootPath, folderPath));
+    return true;
+}
+
+QList<TrashedItem> listTrashItems(const QString& rootPath) {
+    QList<TrashedItem> out;
+    const QDir trashDir(QDir(rootPath).filePath(kTrashDirName));
+    if (!trashDir.exists()) {
+        return out;
+    }
+
+    const QFileInfoList entries =
+        trashDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Time);
+    for (const QFileInfo& entryFi : entries) {
+        const QString entryDir = QDir::cleanPath(entryFi.absoluteFilePath());
+        QFile mf(QDir(entryDir).filePath(kTrashMetaFile));
+        if (!mf.open(QIODevice::ReadOnly)) {
+            continue;
+        }
+        const QJsonDocument jdoc = QJsonDocument::fromJson(mf.readAll());
+        if (!jdoc.isObject()) {
+            continue;
+        }
+        const QJsonObject obj = jdoc.object();
+        const QString itemName = obj["itemName"].toString();
+        if (itemName.isEmpty()) {
+            continue;
+        }
+        const QString stored = QDir::cleanPath(QDir(entryDir).filePath(itemName));
+        if (!QFileInfo::exists(stored)) {
+            continue;
+        }
+
+        TrashedItem item;
+        item.trashEntryDir = entryDir;
+        item.storedPath = stored;
+        item.isFolder = (obj["kind"].toString() == "folder");
+        item.originalRelParent = obj["originalRelParent"].toString();
+        item.deletedAt = QDateTime::fromString(obj["deletedAt"].toString(), Qt::ISODate).toLocalTime();
+        if (!item.deletedAt.isValid()) {
+            item.deletedAt = entryFi.lastModified();
+        }
+
+        if (item.isFolder) {
+            item.folderMeta = readFolderMeta(stored);
+        } else {
+            item.noteSummary = readNoteSummary(stored);
+        }
+        out.append(std::move(item));
+    }
+
+    std::sort(out.begin(), out.end(), [](const TrashedItem& a, const TrashedItem& b) {
+        return a.deletedAt > b.deletedAt;
+    });
+    return out;
+}
+
+bool restoreTrashItem(const QString& rootPath, const TrashedItem& item, QString* outError) {
+    if (!QFileInfo::exists(item.storedPath)) {
+        deleteFolder(item.trashEntryDir);
+        return true;
+    }
+
+    const QString targetParent = item.originalRelParent.isEmpty()
+                                     ? QDir::cleanPath(rootPath)
+                                     : QDir::cleanPath(QDir(rootPath).filePath(item.originalRelParent));
+    QDir().mkpath(targetParent);
+
+    if (!item.isFolder) {
+        QString restoredPath;
+        if (!moveNote(item.storedPath, targetParent, restoredPath)) {
+            const QString dest = uniqueNotePath(targetParent, QFileInfo(item.storedPath).completeBaseName());
+            if (!movePathRobust(item.storedPath, dest, false, outError)) {
+                return false;
+            }
+        }
+        deleteFolder(item.trashEntryDir);
+        return true;
+    }
+
+    // Restoring a folder: pick a non-colliding folder name if one already exists there.
+    const QString baseName = QFileInfo(item.storedPath).fileName();
+    QString destFolder = QDir(targetParent).filePath(baseName);
+    int suffix = 2;
+    while (QDir(destFolder).exists()) {
+        destFolder = QDir(targetParent).filePath(QString("%1 (%2)").arg(baseName).arg(suffix++));
+    }
+    if (!movePathRobust(item.storedPath, destFolder, true, outError)) {
+        return false;
+    }
+    deleteFolder(item.trashEntryDir);
+    return true;
+}
+
+bool permanentlyDeleteTrashItem(const TrashedItem& item, QString* outError) {
+    return deleteFolder(item.trashEntryDir, outError);
+}
+
+bool emptyAppTrash(const QString& rootPath, QString* outError) {
+    const QString trashRoot = QDir(rootPath).filePath(kTrashDirName);
+    if (!QDir(trashRoot).exists()) {
+        return true;
+    }
+    const QList<TrashedItem> items = listTrashItems(rootPath);
+    bool allOk = true;
+    for (const TrashedItem& it : items) {
+        if (!deleteFolder(it.trashEntryDir, outError)) {
+            allOk = false;
+        }
+    }
+    // Also clean up any leftover orphaned directories inside .trash
+    const QFileInfoList rem = QDir(trashRoot).entryInfoList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot);
+    for (const QFileInfo& fi : rem) {
+        if (fi.isDir()) {
+            if (!deleteFolder(fi.absoluteFilePath(), outError)) allOk = false;
+        } else {
+            if (!deleteNoteFile(fi.absoluteFilePath(), outError)) allOk = false;
+        }
+    }
+    return allOk;
 }
 
 namespace {

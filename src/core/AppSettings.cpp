@@ -350,3 +350,23 @@ void AppSettings::setStylusCode(int slot, int code) {
 void AppSettings::setStylusAction(int slot, PenButtonAction action) {
     m_settings.setValue(QString("stylus/btn%1_action").arg(slot + 1), static_cast<int>(action));
 }
+
+QString AppSettings::aiApiKey() const {
+    return m_settings.value("ai/apiKey", "").toString();
+}
+
+void AppSettings::setAiApiKey(const QString& key) {
+    m_settings.setValue("ai/apiKey", key.trimmed());
+}
+
+QString AppSettings::aiModel() const {
+    const QString m = m_settings.value("ai/model", "gemini-3.5-flash").toString().trimmed();
+    if (m.isEmpty() || m == "gemini-2.5-flash") {
+        return QString("gemini-3.5-flash");
+    }
+    return m;
+}
+
+void AppSettings::setAiModel(const QString& model) {
+    m_settings.setValue("ai/model", model.trimmed());
+}

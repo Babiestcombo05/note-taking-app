@@ -44,7 +44,7 @@ protected:
     void resizeEvent(QResizeEvent* event) override;
 
 private:
-    enum class ViewFilter { AllNotes, Recent, Folder };
+    enum class ViewFilter { AllNotes, Recent, Folder, Trash };
 
     void buildUi();
     void rebuildFolderTree();
@@ -56,7 +56,11 @@ private:
 
     void selectAllNotes();
     void selectRecent();
+    void selectTrash();
     void selectFolder(const QString& folderPath);
+    void handleRestoreTrashItem(const NoteStorage::TrashedItem& item);
+    void handlePermanentDeleteTrashItem(const NoteStorage::TrashedItem& item);
+    void handleEmptyTrash();
 
     void createFolderIn(const QString& parentFolder);
     void customizeFolder(const QString& folderPath);
@@ -83,13 +87,16 @@ private:
     QString m_selectedFolder;
     QList<NoteStorage::FolderMeta> m_loadedFolders;
     QList<NoteStorage::NoteSummary> m_loadedNotes;
+    QList<NoteStorage::TrashedItem> m_loadedTrash;
     int m_totalNoteCount = 0;
+    int m_trashCount = 0;
     int m_lastColumnCount = 0;
 
     // Sidebar widgets
     QLabel* m_brandSubLabel = nullptr;
     QPushButton* m_allNotesBtn = nullptr;
     QPushButton* m_recentBtn = nullptr;
+    QPushButton* m_trashBtn = nullptr;
     QPushButton* m_newFolderBtn = nullptr;
     QTreeWidget* m_folderTree = nullptr;
     QLabel* m_storagePathLabel = nullptr;
@@ -105,14 +112,17 @@ private:
     QLineEdit* m_searchEdit = nullptr;
     QPushButton* m_importPdfBtn = nullptr;
     QPushButton* m_newNoteBtn = nullptr;
+    QPushButton* m_emptyTrashBtn = nullptr;
     QPushButton* m_fullscreenBtn = nullptr;
 
-    // Shelf content area (Folders section + Notebooks section)
+    // Shelf content area (Trash banner + Folders section + Notebooks section)
     QScrollArea* m_scrollArea = nullptr;
     QWidget* m_shelfHost = nullptr;
     QVBoxLayout* m_shelfLayout = nullptr;
 
+    QLabel* m_trashBanner = nullptr;
     QWidget* m_foldersSection = nullptr;
+    QPushButton* m_foldersAddBtn = nullptr;
     QGridLayout* m_foldersGrid = nullptr;
 
     QWidget* m_notesSection = nullptr;
