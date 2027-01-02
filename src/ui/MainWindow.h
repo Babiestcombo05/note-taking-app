@@ -21,11 +21,16 @@ class QBoxLayout;
 class QCloseEvent;
 class QComboBox;
 class QFrame;
+class QHBoxLayout;
 class QLabel;
+class QLineEdit;
 class QPropertyAnimation;
 class QPushButton;
+class QScrollArea;
 class QSlider;
 class QStackedWidget;
+class QTreeWidget;
+class QTreeWidgetItem;
 class QVBoxLayout;
 class SettingsDrawer;
 
@@ -48,7 +53,18 @@ private:
     void buildSelectionBar();
     void buildCornerButtons();
     void buildLeftToolRail();
+    void buildNoteTabsUi();
     void buildPenStrip();
+    void setNoteTabsMode(bool enabled);
+    void setMiniNavOpen(bool open);
+    void rebuildNoteTabs();
+    void refreshMiniNavTree();
+    void populateMiniNavFolder(QTreeWidgetItem* parentItem, const QString& folderPath,
+                               const QString& filterLower, bool& anyMatch);
+    void openNoteInTab(const QString& filePath);
+    void activateTab(int index);
+    void closeTab(int index);
+    void cycleTab(int delta);
     void buildTrashOverlay();
     void startBadgeDrag(const QPoint& globalPos);
     void updateBadgeDrag(const QPoint& globalPos);
@@ -139,6 +155,7 @@ private:
     QPushButton* m_shapesBtn = nullptr;
     QPushButton* m_stickerBtn = nullptr;
     QPushButton* m_audioBtn = nullptr;
+    QPushButton* m_tabsBtn = nullptr;
 
     // Synchronized Audio Recording & Ink Replay bar.
     AudioManager* m_audioManager = nullptr;
@@ -202,4 +219,23 @@ private:
     LeftToolSidebar* m_leftSidebar = nullptr;
     QPropertyAnimation* m_leftSidebarAnim = nullptr;
     bool m_leftSidebarOpen = false;
+
+    // Optional Browser-Style Multi-Note Tabs & Mini Note Navigator (toggled from Note Settings)
+    struct OpenNoteTab {
+        QString filePath;
+        QString title;
+    };
+    bool m_noteTabsMode = false;
+    bool m_miniNavOpen = false;
+    QList<OpenNoteTab> m_openTabs;
+    QFrame* m_tabBar = nullptr;
+    QPushButton* m_miniNavToggleBtn = nullptr;
+    QScrollArea* m_tabsScroll = nullptr;
+    QWidget* m_tabsContainer = nullptr;
+    QHBoxLayout* m_tabsLayout = nullptr;
+    QPushButton* m_tabAddBtn = nullptr;
+    QFrame* m_miniNavDrawer = nullptr;
+    QPropertyAnimation* m_miniNavAnim = nullptr;
+    QLineEdit* m_miniNavSearch = nullptr;
+    QTreeWidget* m_miniNavTree = nullptr;
 };

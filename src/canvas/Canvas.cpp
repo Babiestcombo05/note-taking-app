@@ -1029,6 +1029,18 @@ void Canvas::setZoomLocked(bool locked) {
     m_zoomLocked = locked;
 }
 
+void Canvas::setZoomOutAlignEnabled(bool enabled) {
+    m_zoomOutAlignEnabled = enabled;
+}
+
+void Canvas::setZoomOutAlignMode(ZoomOutAlignMode mode) {
+    m_zoomOutAlignMode = mode;
+}
+
+void Canvas::setZoomOutAlignStrength(qreal strength) {
+    m_zoomOutAlignStrength = std::clamp(strength, 0.2, 1.0);
+}
+
 void Canvas::setPenButtonBinding(int slot, int bindCode, PenButtonAction action) {
     if (slot < 0 || slot >= 3) {
         return;
@@ -1892,6 +1904,7 @@ void Canvas::insertImage(const QImage& image, const QString& toastLabel) {
 
     m_selectedIndices.clear();
     m_selectionBoundsMm = QRectF();
+    m_lassoRegionMm = QRectF();
     m_selectedImageIndex = static_cast<int>(m_images.size()) - 1;
     m_toolMode = ToolMode::Lasso;
     emit toolModeChanged(ToolMode::Lasso);
@@ -1955,6 +1968,7 @@ void Canvas::insertPdfPages(std::shared_ptr<QPdfDocument> pdfDoc, int startPage,
     if (count > 0) {
         m_selectedIndices.clear();
         m_selectionBoundsMm = QRectF();
+        m_lassoRegionMm = QRectF();
         m_selectedImageIndex = firstNewIdx;
         m_toolMode = ToolMode::Lasso;
         emit toolModeChanged(ToolMode::Lasso);
@@ -2538,7 +2552,7 @@ QPointF Canvas::screenToWorld(const QPointF& screenPos) const {
 }
 
 void Canvas::applyBlockedZoomOutAlignment(qreal oldZoom, qreal newZoom) {
-    if (newZoom >= oldZoom || !isInfiniteMode()) {
+    if (!m_zoomOutAlignEnabled || newZoom >= oldZoom || !isInfiniteMode()) {
         return;
     }
     const bool lockTop = (m_paperMode == PaperMode::HalfInfinite) || m_infiniteLock.blockTop;
@@ -2556,38 +2570,58 @@ void Canvas::applyBlockedZoomOutAlignment(qreal oldZoom, qreal newZoom) {
 
     const qreal kHeadroomMm = kInfiniteBlockHeadroomMm;
     const qreal zoomRatio = newZoom / std::max(1e-6, oldZoom);
-    const qreal decay = std::pow(zoomRatio, 2.5); // Frame-rate-independent smooth glide toward blocked walls
+    const qreal power = 0.7 + std::clamp(m_zoomOutAlignStrength, 0.0, 1.0) * 2.8;
+    const qreal decay = std::pow(zoomRatio, power);
     const qreal halfW = (width() * 0.5) / ppm;
     const qreal halfH = (height() * 0.5) / ppm;
 
-    // Operate on the post-zoom viewport edges so zooming out around any cursor/pinch anchor
-    // monotonically pulls blocked axes toward their blocked wall(s) without ever fighting the anchor.
-    if (lockLeft && !lockRight) {
-        const qreal curLeft = (m_pageWidthMm * 0.5 + m_panMm.x()) - halfW;
-        const qreal gap = std::max(0.0, curLeft - (-kHeadroomMm));
-        const qreal newLeft = -kHeadroomMm + gap * decay;
-        m_panMm.setX((newLeft + halfW) - m_pageWidthMm * 0.5);
-    } else if (lockRight && !lockLeft) {
-        const qreal curRight = (m_pageWidthMm * 0.5 + m_panMm.x()) + halfW;
-        const qreal gap = std::max(0.0, (m_pageWidthMm + kHeadroomMm) - curRight);
-        const qreal newRight = (m_pageWidthMm + kHeadroomMm) - gap * decay;
-        m_panMm.setX((newRight - halfW) - m_pageWidthMm * 0.5);
-    } else if (lockLeft && lockRight) {
-        m_panMm.setX(m_panMm.x() * decay);
+    const bool doHoriz = (m_zoomOutAlignMode == ZoomOutAlignMode::HorizontalOnly ||
+                          m_zoomOutAlignMode == ZoomOutAlignMode::SmartNearEdge ||
+                          m_zoomOutAlignMode == ZoomOutAlignMode::BothAxes);
+    const bool doVert = (m_zoomOutAlignMode == ZoomOutAlignMode::VerticalOnly ||
+                         m_zoomOutAlignMode == ZoomOutAlignMode::SmartNearEdge ||
+                         m_zoomOutAlignMode == ZoomOutAlignMode::BothAxes);
+
+    // Horizontal alignment: snaps toward Left/Right blocked wall, or smoothly centers L/R when
+    // both walls are free or both walls are blocked (never dragging you back to the top!).
+    if (doHoriz) {
+        if (lockLeft && !lockRight) {
+            const qreal curLeft = (m_pageWidthMm * 0.5 + m_panMm.x()) - halfW;
+            const qreal gap = std::max(0.0, curLeft - (-kHeadroomMm));
+            const qreal newLeft = -kHeadroomMm + gap * decay;
+            m_panMm.setX((newLeft + halfW) - m_pageWidthMm * 0.5);
+        } else if (lockRight && !lockLeft) {
+            const qreal curRight = (m_pageWidthMm * 0.5 + m_panMm.x()) + halfW;
+            const qreal gap = std::max(0.0, (m_pageWidthMm + kHeadroomMm) - curRight);
+            const qreal newRight = (m_pageWidthMm + kHeadroomMm) - gap * decay;
+            m_panMm.setX((newRight - halfW) - m_pageWidthMm * 0.5);
+        } else {
+            m_panMm.setX(m_panMm.x() * decay);
+        }
     }
 
-    if (lockTop && !lockBottom) {
-        const qreal curTop = (m_pageHeightMm * 0.5 + m_panMm.y()) - halfH;
-        const qreal gap = std::max(0.0, curTop - (-kHeadroomMm));
-        const qreal newTop = -kHeadroomMm + gap * decay;
-        m_panMm.setY((newTop + halfH) - m_pageHeightMm * 0.5);
-    } else if (lockBottom && !lockTop) {
-        const qreal curBottom = (m_pageHeightMm * 0.5 + m_panMm.y()) + halfH;
-        const qreal gap = std::max(0.0, (m_pageHeightMm + kHeadroomMm) - curBottom);
-        const qreal newBottom = (m_pageHeightMm + kHeadroomMm) - gap * decay;
-        m_panMm.setY((newBottom - halfH) - m_pageHeightMm * 0.5);
-    } else if (lockTop && lockBottom) {
-        m_panMm.setY(m_panMm.y() * decay);
+    // Vertical alignment: disabled in HorizontalOnly (default), edge-proximity gated in SmartNearEdge,
+    // or full pull in BothAxes / VerticalOnly.
+    if (doVert) {
+        const bool smart = (m_zoomOutAlignMode == ZoomOutAlignMode::SmartNearEdge);
+        const qreal nearThresholdMm = halfH * 1.4;
+        if (lockTop && !lockBottom) {
+            const qreal curTop = (m_pageHeightMm * 0.5 + m_panMm.y()) - halfH;
+            const qreal gap = std::max(0.0, curTop - (-kHeadroomMm));
+            if (!smart || gap <= nearThresholdMm) {
+                const qreal newTop = -kHeadroomMm + gap * decay;
+                m_panMm.setY((newTop + halfH) - m_pageHeightMm * 0.5);
+            }
+        } else if (lockBottom && !lockTop) {
+            const qreal curBottom = (m_pageHeightMm * 0.5 + m_panMm.y()) + halfH;
+            const qreal gap = std::max(0.0, (m_pageHeightMm + kHeadroomMm) - curBottom);
+            if (!smart || gap <= nearThresholdMm) {
+                const qreal newBottom = (m_pageHeightMm + kHeadroomMm) - gap * decay;
+                m_panMm.setY((newBottom - halfH) - m_pageHeightMm * 0.5);
+            }
+        } else if (lockTop && lockBottom) {
+            m_panMm.setY(m_panMm.y() * decay);
+        }
     }
 }
 
@@ -4687,11 +4721,13 @@ void Canvas::deleteSelection() {
     if (m_selectedImageIndex >= 0 && m_selectedImageIndex < static_cast<int>(m_images.size())) {
         pushImagesUndo();
         m_images.erase(m_images.begin() + m_selectedImageIndex);
-        m_selectedImageIndex = -1;
-        update();
+        clearSelection();
         return;
     }
     if (m_selectedIndices.empty() && m_draggingStrokes.empty()) {
+        if (!m_lassoRegionMm.isEmpty()) {
+            clearSelection();
+        }
         return;
     }
     if (!m_draggingStrokes.empty()) {
@@ -4730,8 +4766,7 @@ void Canvas::deleteSelection() {
             m_inkCacheDirty = true;
         }
     }
-    m_selectionBoundsMm = QRectF();
-    update();
+    clearSelection();
 }
 
 void Canvas::setSelectionStyle(const QColor& color, qreal widthMm, bool applyColor, bool applyWidth) {
@@ -4758,11 +4793,10 @@ void Canvas::setSelectionStyle(const QColor& color, qreal widthMm, bool applyCol
             StrokeMath::recomputeBounds(s);
         }
     }
-    recomputeSelectionBounds();
     resetInkCache();
     showToast(applyColor && applyWidth ? "Color & size updated"
                                        : (applyColor ? "Color updated" : "Size updated"));
-    update();
+    clearSelection();
 }
 
 QPointF Canvas::rotationHandleScreenPos(const QPointF& origin, qreal ppm) const {
@@ -4838,7 +4872,7 @@ void Canvas::copySelection() {
         m_clipboardImageHalfW = ci.halfW;
         m_clipboardImageHalfH = ci.halfH;
         showToast("Copied");
-        update();
+        clearSelection();
         return;
     }
     if (m_selectedIndices.empty()) {
@@ -4853,7 +4887,7 @@ void Canvas::copySelection() {
         }
     }
     showToast("Copied");
-    update();
+    clearSelection();
 }
 
 void Canvas::duplicateSelection() {
@@ -4862,6 +4896,7 @@ void Canvas::duplicateSelection() {
         CanvasImage copy = m_images[m_selectedImageIndex];
         copy.centerMm += QPointF(8.0, 8.0);
         m_images.push_back(std::move(copy));
+        m_lassoRegionMm = QRectF();
         m_selectedImageIndex = static_cast<int>(m_images.size()) - 1;
         showToast("Duplicated");
         update();
@@ -4894,6 +4929,7 @@ void Canvas::duplicateSelection() {
         m_strokes.push_back(std::move(copy));
     }
 
+    m_lassoRegionMm = QRectF();
     m_selectedIndices = std::move(newSelection);
     recomputeSelectionBounds();
     showToast("Duplicated");
@@ -4979,6 +5015,8 @@ void Canvas::pasteClipboard() {
 
     m_toolMode = ToolMode::Lasso;
     emit toolModeChanged(ToolMode::Lasso);
+    m_lassoRegionMm = QRectF();
+    m_selectedImageIndex = -1;
     m_selectedIndices = std::move(newSelection);
     recomputeSelectionBounds();
     showToast("Pasted");
@@ -6473,7 +6511,8 @@ void Canvas::keyPressEvent(QKeyEvent* event) {
         return;
     }
     if ((event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace) &&
-        (!m_selectedIndices.empty() || !m_draggingStrokes.empty() || m_selectedImageIndex >= 0)) {
+        (!m_selectedIndices.empty() || !m_draggingStrokes.empty() ||
+         m_selectedImageIndex >= 0 || !m_lassoRegionMm.isEmpty())) {
         deleteSelection();
         event->accept();
         return;

@@ -43,10 +43,12 @@
 #include <QPropertyAnimation>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QScrollArea>
 #include <QShortcut>
 #include <QSlider>
 #include <QSpinBox>
 #include <QStackedWidget>
+#include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -64,6 +66,7 @@
 
 namespace {
 constexpr int kEdgeMargin = 14;
+constexpr int kTabBarHeight = 36;
 constexpr int kDrawerTopPx = 58;
 constexpr int kDrawerBottomMargin = 14;
 } // namespace
@@ -107,6 +110,9 @@ MainWindow::MainWindow(QWidget* parent)
     m_canvas = new Canvas(m_workspace);
     m_canvas->setZoom(m_settings.savedZoom());
     m_canvas->setZoomLocked(m_settings.zoomLocked());
+    m_canvas->setZoomOutAlignEnabled(m_settings.zoomOutAlignEnabled());
+    m_canvas->setZoomOutAlignMode(m_settings.zoomOutAlignMode());
+    m_canvas->setZoomOutAlignStrength(m_settings.zoomOutAlignStrength());
     m_canvas->setPenColor(m_settings.penColor());
     m_canvas->setPenWidthMm(m_settings.penWidthMm());
     m_canvas->setPenType(m_settings.penType());
@@ -130,8 +136,13 @@ MainWindow::MainWindow(QWidget* parent)
     buildSelectionBar();
     buildCornerButtons();
     buildLeftToolRail();
+    buildNoteTabsUi();
     buildPenStrip();
     buildTrashOverlay();
+    m_noteTabsMode = m_settings.noteTabsModeEnabled();
+    if (m_tabBar) {
+        m_tabBar->setVisible(m_noteTabsMode);
+    }
 
     // Floating left-side Advanced Tools Sidebar (Calculator, AI, Timer...) with smooth slide animation!
     m_leftSidebar = new LeftToolSidebar(m_canvas, &m_settings, m_workspace);
@@ -221,10 +232,37 @@ MainWindow::MainWindow(QWidget* parent)
     });
     auto* exitFs = new QShortcut(QKeySequence(Qt::Key_Escape), this);
     connect(exitFs, &QShortcut::activated, this, [this]() {
-        if (m_drawerOpen) {
+        if (m_miniNavOpen) {
+            setMiniNavOpen(false);
+        } else if (m_drawerOpen) {
             setDrawerOpen(false);
         } else if (isFullScreen()) {
             setFullScreenMode(false);
+        }
+    });
+
+    // Browser-style tab shortcuts when Multi-Note Tabs mode is active
+    auto* closeTabSc = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_W), this);
+    connect(closeTabSc, &QShortcut::activated, this, [this]() {
+        if (m_stack->currentWidget() == m_workspace && m_noteTabsMode && !m_currentNotePath.isEmpty()) {
+            for (int i = 0; i < m_openTabs.size(); ++i) {
+                if (QDir::cleanPath(m_openTabs[i].filePath) == QDir::cleanPath(m_currentNotePath)) {
+                    closeTab(i);
+                    break;
+                }
+            }
+        }
+    });
+    auto* nextTabSc = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Tab), this);
+    connect(nextTabSc, &QShortcut::activated, this, [this]() {
+        if (m_stack->currentWidget() == m_workspace && m_noteTabsMode && m_openTabs.size() > 1) {
+            cycleTab(1);
+        }
+    });
+    auto* prevTabSc = new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Tab), this);
+    connect(prevTabSc, &QShortcut::activated, this, [this]() {
+        if (m_stack->currentWidget() == m_workspace && m_noteTabsMode && m_openTabs.size() > 1) {
+            cycleTab(-1);
         }
     });
 
@@ -286,17 +324,17 @@ void MainWindow::buildFloatingPill() {
     m_pillBar->setStyleSheet(
         "QFrame#pillBar {"
         "  background-color: #FFFFFF;"
-        "  border: 1px solid #CBD5E1;"
-        "  border-radius: 28px;"
+        "  border: 1px solid #E9E8E4;"
+        "  border-radius: 26px;"
         "}"
         "QPushButton {"
         "  background: transparent;"
         "  border: 1.5px solid transparent;"
-        "  border-radius: 22px;"
+        "  border-radius: 20px;"
         "  padding: 0px;"
         "}"
-        "QPushButton:hover { background: #F1F5F9; border-color: #E2E8F0; }"
-        "QPushButton:checked { background: #EFF6FF; border-color: #93C5FD; }");
+        "QPushButton:hover { background: #F7F6F3; border-color: #E9E8E4; }"
+        "QPushButton:checked { background: #EAEAE6; border-color: #DCDAD3; }");
 
     m_pillLayout = new QBoxLayout(QBoxLayout::LeftToRight, m_pillBar);
     m_pillLayout->setSizeConstraint(QLayout::SetFixedSize);
@@ -335,6 +373,10 @@ void MainWindow::buildFloatingPill() {
     m_audioBtn->setIcon(Icons::makeMicToolIcon(false));
     m_audioBtn->setToolTip("Audio Recording & Synchronized Ink Replay");
 
+    m_tabsBtn = new QPushButton(m_pillBar);
+    m_tabsBtn->setIcon(Icons::makeTabsToolIcon(m_settings.noteTabsModeEnabled()));
+    m_tabsBtn->setToolTip("Multi-Note Tabs & Mini Navigator — open and switch between multiple notes like browser tabs");
+
     for (auto* b : {m_penBtn, m_markerBtn, m_eraserBtn, m_lassoBtn, m_laserBtn}) {
         b->setFixedSize(44, 44);
         b->setIconSize(QSize(30, 30));
@@ -349,6 +391,12 @@ void MainWindow::buildFloatingPill() {
         b->setCursor(Qt::PointingHandCursor);
         b->setFocusPolicy(Qt::NoFocus);
     }
+    m_tabsBtn->setFixedSize(44, 44);
+    m_tabsBtn->setIconSize(QSize(30, 30));
+    m_tabsBtn->setCheckable(true);
+    m_tabsBtn->setChecked(m_settings.noteTabsModeEnabled());
+    m_tabsBtn->setCursor(Qt::PointingHandCursor);
+    m_tabsBtn->setFocusPolicy(Qt::NoFocus);
     m_penBtn->setChecked(true);
 
     auto* toolGroup = new QButtonGroup(this);
@@ -367,6 +415,7 @@ void MainWindow::buildFloatingPill() {
     m_pillLayout->addWidget(m_shapesBtn);
     m_pillLayout->addWidget(m_stickerBtn);
     m_pillLayout->addWidget(m_audioBtn);
+    m_pillLayout->addWidget(m_tabsBtn);
 
     // Tap once to switch tool; tap again while already active to open its settings popup!
     connect(m_penBtn, &QPushButton::clicked, this, [this]() {
@@ -403,6 +452,10 @@ void MainWindow::buildFloatingPill() {
     connect(m_shapesBtn, &QPushButton::clicked, this, &MainWindow::openShapePicker);
     connect(m_stickerBtn, &QPushButton::clicked, this, &MainWindow::openStickerPicker);
     connect(m_audioBtn, &QPushButton::clicked, this, &MainWindow::toggleAudioBar);
+    connect(m_tabsBtn, &QPushButton::clicked, this, [this](bool checked) {
+        m_settings.setNoteTabsModeEnabled(checked);
+        setNoteTabsMode(checked);
+    });
 }
 
 void MainWindow::buildAudioBar() {
@@ -412,19 +465,19 @@ void MainWindow::buildAudioBar() {
     m_audioBar->setObjectName("audioBar");
     m_audioBar->setStyleSheet(
         "QFrame#audioBar {"
-        "  background-color: rgba(255, 255, 255, 245);"
-        "  border: 1px solid #CBD5E1;"
-        "  border-radius: 22px;"
+        "  background-color: rgba(255, 255, 255, 248);"
+        "  border: 1px solid #E9E8E4;"
+        "  border-radius: 20px;"
         "}"
-        "QLabel { color: #334155; font-size: 12px; font-weight: 600; background: transparent; }"
+        "QLabel { color: #37352F; font-size: 12px; font-weight: 600; background: transparent; }"
         "QComboBox {"
-        "  background: #F1F5F9; color: #0F172A; border: 1px solid #CBD5E1;"
-        "  border-radius: 10px; padding: 3px 8px; font-size: 11.5px; font-weight: 600;"
+        "  background: #F7F6F3; color: #37352F; border: 1px solid #E9E8E4;"
+        "  border-radius: 8px; padding: 3px 8px; font-size: 11.5px; font-weight: 600;"
         "}"
-        "QSlider::groove:horizontal { height: 5px; background: #E2E8F0; border-radius: 2.5px; }"
-        "QSlider::sub-page:horizontal { background: #2563EB; border-radius: 2.5px; }"
+        "QSlider::groove:horizontal { height: 5px; background: #E9E8E4; border-radius: 2.5px; }"
+        "QSlider::sub-page:horizontal { background: #37352F; border-radius: 2.5px; }"
         "QSlider::handle:horizontal { width: 14px; height: 14px; margin: -5px 0; "
-        "  background: #2563EB; border: 2px solid #FFFFFF; border-radius: 7px; }");
+        "  background: #37352F; border: 2px solid #FFFFFF; border-radius: 7px; }");
 
     auto* row = new QHBoxLayout(m_audioBar);
     row->setContentsMargins(10, 6, 10, 6);
@@ -444,10 +497,10 @@ void MainWindow::buildAudioBar() {
     m_audioPlayBtn->setFocusPolicy(Qt::NoFocus);
     m_audioPlayBtn->setToolTip("Play selected recording with synchronized ink reveal");
     m_audioPlayBtn->setStyleSheet(
-        "QPushButton { background: #2563EB; color: #FFFFFF; border: none; border-radius: 15px; "
-        "padding: 0px 13px; font-size: 12px; font-weight: 700; }"
-        "QPushButton:hover { background: #1D4ED8; }"
-        "QPushButton:disabled { background: #CBD5E1; color: #64748B; }");
+        "QPushButton { background: #37352F; color: #FFFFFF; border: none; border-radius: 15px; "
+        "padding: 0px 13px; font-size: 12px; font-weight: 600; }"
+        "QPushButton:hover { background: #2F2D28; }"
+        "QPushButton:disabled { background: #DCDAD3; color: #787774; }");
     connect(m_audioPlayBtn, &QPushButton::clicked, this, &MainWindow::toggleAudioPlayback);
     row->addWidget(m_audioPlayBtn);
 
@@ -632,19 +685,19 @@ void MainWindow::buildSelectionBar() {
     m_selectionBar->setStyleSheet(
         "QFrame#selectionBar {"
         "  background-color: #FFFFFF;"
-        "  border: 1px solid #CBD5E1;"
-        "  border-radius: 18px;"
+        "  border: 1px solid #E9E8E4;"
+        "  border-radius: 14px;"
         "}"
         "QPushButton {"
         "  background: transparent;"
-        "  color: #0F172A;"
+        "  color: #37352F;"
         "  border: none;"
-        "  border-radius: 13px;"
+        "  border-radius: 9px;"
         "  padding: 5px 11px;"
         "  font-size: 12px;"
-        "  font-weight: 600;"
+        "  font-weight: 500;"
         "}"
-        "QPushButton:hover { background: #EFF6FF; color: #1D4ED8; }"
+        "QPushButton:hover { background: #EFEFED; color: #37352F; }"
         "QPushButton#askAiSelBtn { background: #F5F3FF; color: #6D28D9; font-weight: 700; }"
         "QPushButton#askAiSelBtn:hover { background: #EDE9FE; color: #5B21B6; }"
         "QPushButton#deleteSelBtn { color: #DC2626; }"
@@ -757,13 +810,13 @@ void MainWindow::updateSelectionBar(bool showBar, const QRect& selectionScreenRe
 void MainWindow::buildCornerButtons() {
     const QString cornerStyle =
         "QPushButton {"
-        "  background-color: rgba(31, 41, 55, 175);"
+        "  background-color: rgba(55, 53, 47, 190);"
         "  border: none;"
         "  border-radius: 18px;"
         "}"
-        "QPushButton:hover { background-color: rgba(31, 41, 55, 220); }"
-        "QPushButton:checked { background-color: #2563EB; }"
-        "QPushButton:disabled { background-color: rgba(31, 41, 55, 70); }";
+        "QPushButton:hover { background-color: #37352F; }"
+        "QPushButton:checked { background-color: #0F766E; }"
+        "QPushButton:disabled { background-color: rgba(55, 53, 47, 65); }";
 
     // Top-left Back to Library button + Undo / Redo + clickable Note Title pill.
     m_backBtn = new QPushButton(m_workspace);
@@ -805,15 +858,15 @@ void MainWindow::buildCornerButtons() {
     m_noteTitleBtn->setToolTip("Click to rename this note");
     m_noteTitleBtn->setStyleSheet(
         "QPushButton {"
-        "  background-color: rgba(255, 255, 255, 225);"
-        "  color: #0F172A;"
-        "  border: 1px solid #CBD5E1;"
-        "  border-radius: 16px;"
-        "  padding: 0px 13px;"
+        "  background-color: rgba(247, 246, 243, 240);"
+        "  color: #37352F;"
+        "  border: 1px solid #E9E8E4;"
+        "  border-radius: 10px;"
+        "  padding: 0px 12px;"
         "  font-size: 12px;"
         "  font-weight: 600;"
         "}"
-        "QPushButton:hover { background-color: #F8FAFC; border-color: #94A3B8; }");
+        "QPushButton:hover { background-color: #EFEFED; border-color: #DCDAD3; }");
     connect(m_noteTitleBtn, &QPushButton::clicked, this, &MainWindow::renameCurrentNote);
     m_noteTitleBtn->hide();
 
@@ -881,14 +934,14 @@ void MainWindow::buildCornerButtons() {
         "• Infinite / A4 / Custom: recenters all directions");
     m_centerBtn->setStyleSheet(
         "QPushButton {"
-        "  background-color: rgba(37, 99, 235, 220);"
+        "  background-color: rgba(55, 53, 47, 220);"
         "  color: #FFFFFF;"
         "  font-size: 12px;"
         "  font-weight: 600;"
         "  border: none;"
         "  border-radius: 16px;"
         "}"
-        "QPushButton:hover { background-color: rgba(29, 78, 216, 240); }");
+        "QPushButton:hover { background-color: #37352F; }");
     connect(m_centerBtn, &QPushButton::clicked, m_canvas, &Canvas::goToCenter);
 }
 
@@ -1201,12 +1254,24 @@ void MainWindow::applyPillLayout() {
 }
 
 void MainWindow::repositionOverlays() {
-    m_canvas->setGeometry(m_workspace->rect());
+    const int cw = m_workspace->width();
+    const int ch = m_workspace->height();
+    const int topOff = m_noteTabsMode ? kTabBarHeight : 0;
+    const int topY = topOff + kEdgeMargin;
+    const int drawerTopY = topOff + kDrawerTopPx;
+
+    if (m_tabBar) {
+        m_tabBar->setVisible(m_noteTabsMode);
+        if (m_noteTabsMode) {
+            m_tabBar->setGeometry(0, 0, cw, kTabBarHeight);
+            m_tabBar->raise();
+        }
+    }
+
+    m_canvas->setGeometry(0, topOff, cw, std::max(1, ch - topOff));
     m_pillBar->adjustSize();
     const int pw = m_pillBar->width();
     const int ph = m_pillBar->height();
-    const int cw = m_workspace->width();
-    const int ch = m_workspace->height();
 
     const int railOffset = m_leftRail ? (m_leftRail->sizeHint().width() + 10) : 0;
     const int leftBarX = (m_leftSidebarOpen && m_leftSidebar)
@@ -1214,10 +1279,10 @@ void MainWindow::repositionOverlays() {
                              : (kEdgeMargin + railOffset);
     switch (m_currentEdge) {
     case BarEdge::Bottom: m_pillBar->move((cw - pw) / 2, ch - ph - kEdgeMargin); break;
-    case BarEdge::Left:   m_pillBar->move(leftBarX, (ch - ph) / 2); break;
-    case BarEdge::Right:  m_pillBar->move(cw - pw - kEdgeMargin, (ch - ph) / 2); break;
+    case BarEdge::Left:   m_pillBar->move(leftBarX, topOff + (ch - topOff - ph) / 2); break;
+    case BarEdge::Right:  m_pillBar->move(cw - pw - kEdgeMargin, topOff + (ch - topOff - ph) / 2); break;
     case BarEdge::Top:
-    default:              m_pillBar->move((cw - pw) / 2, kEdgeMargin); break;
+    default:              m_pillBar->move((cw - pw) / 2, topY); break;
     }
     m_pillBar->raise();
 
@@ -1225,17 +1290,17 @@ void MainWindow::repositionOverlays() {
     const int leftRailX = kEdgeMargin;
     if (m_leftRail) {
         m_leftRail->adjustSize();
-        m_leftRail->move(leftRailX, kDrawerTopPx);
+        m_leftRail->move(leftRailX, drawerTopY);
         m_leftRail->raise();
     }
 
     const int leftSidebarOpenX = leftRailX + (m_leftRail ? m_leftRail->width() + 8 : 0);
     if (m_leftSidebar) {
-        const int maxLeftH = std::max(260, ch - kDrawerTopPx - kDrawerBottomMargin - 46);
+        const int maxLeftH = std::max(260, ch - drawerTopY - kDrawerBottomMargin - 46);
         m_leftSidebar->setFixedHeight(maxLeftH);
         const int targetX = m_leftSidebarOpen ? leftSidebarOpenX : (-m_leftSidebar->width() - 16);
         if (m_leftSidebarAnim->state() != QAbstractAnimation::Running) {
-            m_leftSidebar->move(targetX, kDrawerTopPx);
+            m_leftSidebar->move(targetX, drawerTopY);
         }
         m_leftSidebar->raise();
     }
@@ -1246,7 +1311,7 @@ void MainWindow::repositionOverlays() {
     } else if (m_leftSidebarOpen && m_leftSidebar) {
         leftX = leftSidebarOpenX + m_leftSidebar->width() + 10;
     }
-    int penStripY = (ch - m_penStrip->height()) / 2;
+    int penStripY = topOff + (ch - topOff - m_penStrip->height()) / 2;
     if (!m_leftSidebarOpen && m_currentEdge != BarEdge::Left &&
         m_leftRail && leftX < m_leftRail->x() + m_leftRail->width() + 6) {
         const int minY = m_leftRail->y() + m_leftRail->height() + 12;
@@ -1256,36 +1321,40 @@ void MainWindow::repositionOverlays() {
     m_penStrip->move(leftX, penStripY);
     m_penStrip->raise();
 
-    m_backBtn->move(kEdgeMargin, kEdgeMargin);
-    m_undoBtn->move(m_backBtn->x() + m_backBtn->width() + 8, kEdgeMargin);
-    m_redoBtn->move(m_undoBtn->x() + m_undoBtn->width() + 8, kEdgeMargin);
+    m_backBtn->move(kEdgeMargin, topY);
+    m_undoBtn->move(m_backBtn->x() + m_backBtn->width() + 8, topY);
+    m_redoBtn->move(m_undoBtn->x() + m_undoBtn->width() + 8, topY);
     m_backBtn->raise();
     m_undoBtn->raise();
     m_redoBtn->raise();
 
-    if (m_noteTitleBtn && !m_currentNoteTitle.isEmpty()) {
-        const int titleX = m_redoBtn->x() + m_redoBtn->width() + 10;
-        const int rightLimit = (m_currentEdge == BarEdge::Top)
-                                   ? (m_pillBar->x() - 12)
-                                   : (m_addBtn ? m_addBtn->x() - 12 : cw - 160);
-        const int maxTitleW = std::min(220, rightLimit - titleX);
-        if (maxTitleW >= 72) {
-            const QString elided = m_noteTitleBtn->fontMetrics().elidedText(
-                m_currentNoteTitle, Qt::ElideRight, maxTitleW - 28);
-            m_noteTitleBtn->setText(elided);
-            m_noteTitleBtn->adjustSize();
-            m_noteTitleBtn->setFixedHeight(32);
-            m_noteTitleBtn->move(titleX, kEdgeMargin + 2);
-            m_noteTitleBtn->show();
-            m_noteTitleBtn->raise();
-        } else {
+    if (m_noteTitleBtn) {
+        if (m_noteTabsMode || m_currentNoteTitle.isEmpty()) {
             m_noteTitleBtn->hide();
+        } else {
+            const int titleX = m_redoBtn->x() + m_redoBtn->width() + 10;
+            const int rightLimit = (m_currentEdge == BarEdge::Top)
+                                       ? (m_pillBar->x() - 12)
+                                       : (m_addBtn ? m_addBtn->x() - 12 : cw - 160);
+            const int maxTitleW = std::min(220, rightLimit - titleX);
+            if (maxTitleW >= 72) {
+                const QString elided = m_noteTitleBtn->fontMetrics().elidedText(
+                    m_currentNoteTitle, Qt::ElideRight, maxTitleW - 28);
+                m_noteTitleBtn->setText(elided);
+                m_noteTitleBtn->adjustSize();
+                m_noteTitleBtn->setFixedHeight(32);
+                m_noteTitleBtn->move(titleX, topY + 2);
+                m_noteTitleBtn->show();
+                m_noteTitleBtn->raise();
+            } else {
+                m_noteTitleBtn->hide();
+            }
         }
     }
 
-    m_fullscreenBtn->move(cw - m_fullscreenBtn->width() - kEdgeMargin, kEdgeMargin);
-    m_gearBtn->move(m_fullscreenBtn->x() - m_gearBtn->width() - 8, kEdgeMargin);
-    m_addBtn->move(m_gearBtn->x() - m_addBtn->width() - 8, kEdgeMargin);
+    m_fullscreenBtn->move(cw - m_fullscreenBtn->width() - kEdgeMargin, topY);
+    m_gearBtn->move(m_fullscreenBtn->x() - m_gearBtn->width() - 8, topY);
+    m_addBtn->move(m_gearBtn->x() - m_addBtn->width() - 8, topY);
     m_fullscreenBtn->raise();
     m_gearBtn->raise();
     m_addBtn->raise();
@@ -1293,7 +1362,7 @@ void MainWindow::repositionOverlays() {
     if (m_pagesBtn && m_pagesBtn->isVisible()) {
         m_pagesBtn->adjustSize();
         m_pagesBtn->setFixedHeight(36);
-        m_pagesBtn->move(m_addBtn->x() - m_pagesBtn->width() - 8, kEdgeMargin);
+        m_pagesBtn->move(m_addBtn->x() - m_pagesBtn->width() - 8, topY);
         m_pagesBtn->raise();
     }
 
@@ -1307,9 +1376,9 @@ void MainWindow::repositionOverlays() {
         int ax = (cw - aw) / 2;
         int ay = (m_currentEdge == BarEdge::Top)
                      ? (m_pillBar->y() + ph + 10)
-                     : ((m_currentEdge == BarEdge::Bottom) ? (m_pillBar->y() - ah - 10) : kEdgeMargin);
+                     : ((m_currentEdge == BarEdge::Bottom) ? (m_pillBar->y() - ah - 10) : topY);
         ax = std::clamp(ax, kEdgeMargin, std::max(kEdgeMargin, cw - aw - kEdgeMargin));
-        ay = std::clamp(ay, kEdgeMargin, std::max(kEdgeMargin, ch - ah - kEdgeMargin));
+        ay = std::clamp(ay, topY, std::max(topY, ch - ah - kEdgeMargin));
         m_audioBar->move(ax, ay);
         m_audioBar->show();
         m_audioBar->raise();
@@ -1317,14 +1386,26 @@ void MainWindow::repositionOverlays() {
 
     // Keep Settings drawer sized cleanly right below the top-right buttons.
     if (m_settingsDrawer) {
-        const int maxDrawerH = std::max(120, ch - kDrawerTopPx - kDrawerBottomMargin);
+        const int maxDrawerH = std::max(120, ch - drawerTopY - kDrawerBottomMargin);
         m_settingsDrawer->setFixedHeight(maxDrawerH);
         const int targetX = m_drawerOpen ? (cw - m_settingsDrawer->width() - kEdgeMargin)
                                          : (cw + 12);
         if (m_drawerAnim->state() != QAbstractAnimation::Running) {
-            m_settingsDrawer->move(targetX, kDrawerTopPx);
+            m_settingsDrawer->move(targetX, drawerTopY);
         }
         m_settingsDrawer->raise();
+    }
+
+    // Keep Mini Note Navigator drawer sized cleanly right below the tab strip.
+    if (m_miniNavDrawer && m_miniNavAnim) {
+        const int navTop = kTabBarHeight + 8;
+        const int maxNavH = std::max(220, ch - navTop - kDrawerBottomMargin);
+        m_miniNavDrawer->setFixedHeight(maxNavH);
+        const int targetX = (m_noteTabsMode && m_miniNavOpen) ? 8 : (-m_miniNavDrawer->width() - 16);
+        if (m_miniNavAnim->state() != QAbstractAnimation::Running) {
+            m_miniNavDrawer->move(targetX, navTop);
+        }
+        m_miniNavDrawer->raise();
     }
 }
 
@@ -1341,11 +1422,12 @@ void MainWindow::setDrawerOpen(bool open) {
 
     const int cw = m_workspace->width();
     const int ch = m_workspace->height();
-    const int maxDrawerH = std::max(120, ch - kDrawerTopPx - kDrawerBottomMargin);
+    const int drawerTopY = (m_noteTabsMode ? kTabBarHeight : 0) + kDrawerTopPx;
+    const int maxDrawerH = std::max(120, ch - drawerTopY - kDrawerBottomMargin);
     m_settingsDrawer->setFixedHeight(maxDrawerH);
 
-    const QPoint openPos(cw - m_settingsDrawer->width() - kEdgeMargin, kDrawerTopPx);
-    const QPoint closedPos(cw + 12, kDrawerTopPx);
+    const QPoint openPos(cw - m_settingsDrawer->width() - kEdgeMargin, drawerTopY);
+    const QPoint closedPos(cw + 12, drawerTopY);
 
     m_drawerAnim->stop();
     if (open) {
@@ -1472,12 +1554,13 @@ void MainWindow::setLeftSidebarOpen(bool open) {
     refreshLeftRailIcons();
 
     const int ch = m_workspace->height();
-    const int maxLeftH = std::max(260, ch - kDrawerTopPx - kDrawerBottomMargin - 46);
+    const int drawerTopY = (m_noteTabsMode ? kTabBarHeight : 0) + kDrawerTopPx;
+    const int maxLeftH = std::max(260, ch - drawerTopY - kDrawerBottomMargin - 46);
     m_leftSidebar->setFixedHeight(maxLeftH);
 
     const int openX = kEdgeMargin + (m_leftRail ? m_leftRail->width() + 8 : 0);
-    const QPoint openPos(openX, kDrawerTopPx);
-    const QPoint closedPos(-m_leftSidebar->width() - 16, kDrawerTopPx);
+    const QPoint openPos(openX, drawerTopY);
+    const QPoint closedPos(-m_leftSidebar->width() - 16, drawerTopY);
 
     m_leftSidebarAnim->stop();
     if (open) {
@@ -1833,6 +1916,7 @@ void MainWindow::saveSelectionAsSticker() {
         m_stickers.append(std::move(st));
         StickerStore::saveAll(m_stickers);
         m_canvas->showToastMessage("Sticker saved!");
+        m_canvas->clearSelection();
     }
 }
 
@@ -1904,9 +1988,26 @@ void MainWindow::openNoteFile(const QString& filePath) {
         return;
     }
 
-    m_currentNotePath = filePath;
+    m_currentNotePath = QDir::cleanPath(filePath);
     m_currentNoteTitle = doc.title.isEmpty() ? QFileInfo(filePath).completeBaseName() : doc.title;
     m_noteDirty = false;
+
+    // Track this note in the browser-style Open Tabs list (focus existing tab if already open).
+    bool foundTab = false;
+    for (OpenNoteTab& t : m_openTabs) {
+        if (QDir::cleanPath(t.filePath) == m_currentNotePath) {
+            t.title = m_currentNoteTitle;
+            foundTab = true;
+            break;
+        }
+    }
+    if (!foundTab) {
+        m_openTabs.append(OpenNoteTab{m_currentNotePath, m_currentNoteTitle});
+    }
+    rebuildNoteTabs();
+    if (m_miniNavOpen) {
+        refreshMiniNavTree();
+    }
 
     m_canvas->loadDocument(doc);
     if (m_audioManager) {
@@ -1921,6 +2022,435 @@ void MainWindow::openNoteFile(const QString& filePath) {
     updateNoteTitleDisplay();
     repositionOverlays();
     m_canvas->setFocus();
+}
+
+void MainWindow::buildNoteTabsUi() {
+    // ── Browser-style top tab strip (Notion Classic warm palette) ──────────
+    m_tabBar = new QFrame(m_workspace);
+    m_tabBar->setObjectName("noteTabBar");
+    m_tabBar->setFixedHeight(kTabBarHeight);
+    m_tabBar->setStyleSheet(
+        "QFrame#noteTabBar {"
+        "  background-color: #F7F6F3;"
+        "  border-bottom: 1px solid #E9E8E4;"
+        "}");
+    auto* barLay = new QHBoxLayout(m_tabBar);
+    barLay->setContentsMargins(8, 4, 8, 0);
+    barLay->setSpacing(6);
+
+    m_miniNavToggleBtn = new QPushButton("☰ Notes", m_tabBar);
+    m_miniNavToggleBtn->setCheckable(true);
+    m_miniNavToggleBtn->setFixedHeight(28);
+    m_miniNavToggleBtn->setCursor(Qt::PointingHandCursor);
+    m_miniNavToggleBtn->setFocusPolicy(Qt::NoFocus);
+    m_miniNavToggleBtn->setToolTip("Open mini folder & notes navigator");
+    m_miniNavToggleBtn->setStyleSheet(
+        "QPushButton {"
+        "  background: transparent; color: #5F5E5B; border: 1px solid transparent;"
+        "  border-radius: 7px; padding: 0px 10px; font-size: 12px; font-weight: 600;"
+        "}"
+        "QPushButton:hover { background: #EFEFED; color: #37352F; }"
+        "QPushButton:checked { background: #EAEAE6; color: #37352F; border-color: #DCDAD3; }");
+    connect(m_miniNavToggleBtn, &QPushButton::clicked, this, [this](bool checked) {
+        setMiniNavOpen(checked);
+    });
+    barLay->addWidget(m_miniNavToggleBtn);
+
+    m_tabsScroll = new QScrollArea(m_tabBar);
+    m_tabsScroll->setWidgetResizable(true);
+    m_tabsScroll->setFrameShape(QFrame::NoFrame);
+    m_tabsScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_tabsScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_tabsScroll->setStyleSheet("QScrollArea { background: transparent; border: none; }");
+
+    m_tabsContainer = new QWidget(m_tabsScroll);
+    m_tabsContainer->setStyleSheet("background: transparent;");
+    m_tabsLayout = new QHBoxLayout(m_tabsContainer);
+    m_tabsLayout->setContentsMargins(0, 0, 0, 0);
+    m_tabsLayout->setSpacing(4);
+    m_tabsLayout->addStretch(1);
+    m_tabsScroll->setWidget(m_tabsContainer);
+    barLay->addWidget(m_tabsScroll, 1);
+
+    m_tabAddBtn = new QPushButton("+", m_tabBar);
+    m_tabAddBtn->setFixedSize(28, 28);
+    m_tabAddBtn->setCursor(Qt::PointingHandCursor);
+    m_tabAddBtn->setFocusPolicy(Qt::NoFocus);
+    m_tabAddBtn->setToolTip("Open a new note in a new tab");
+    m_tabAddBtn->setStyleSheet(
+        "QPushButton {"
+        "  background: transparent; color: #5F5E5B; border: none;"
+        "  border-radius: 7px; font-size: 16px; font-weight: 600; padding: 0px;"
+        "}"
+        "QPushButton:hover { background: #EFEFED; color: #37352F; }");
+    connect(m_tabAddBtn, &QPushButton::clicked, this, [this]() {
+        const QString folder = m_currentNotePath.isEmpty()
+                                   ? m_settings.storageRoot()
+                                   : QFileInfo(m_currentNotePath).absolutePath();
+        createNewNoteInFolder(folder);
+    });
+    barLay->addWidget(m_tabAddBtn);
+    m_tabBar->hide();
+
+    // ── Floating Mini Note Navigator drawer ────────────────────────────────
+    m_miniNavDrawer = new QFrame(m_workspace);
+    m_miniNavDrawer->setObjectName("miniNavDrawer");
+    m_miniNavDrawer->setFixedWidth(262);
+    m_miniNavDrawer->setStyleSheet(
+        "QFrame#miniNavDrawer {"
+        "  background-color: #F7F6F3;"
+        "  border: 1px solid #E9E8E4;"
+        "  border-radius: 12px;"
+        "}");
+    auto* navLay = new QVBoxLayout(m_miniNavDrawer);
+    navLay->setContentsMargins(10, 10, 10, 10);
+    navLay->setSpacing(8);
+
+    auto* navHdr = new QHBoxLayout();
+    auto* navTitle = new QLabel("Quick Navigate", m_miniNavDrawer);
+    navTitle->setStyleSheet("color: #37352F; font-size: 13px; font-weight: 700; background: transparent;");
+    auto* navClose = new QPushButton("×", m_miniNavDrawer);
+    navClose->setFixedSize(26, 26);
+    navClose->setCursor(Qt::PointingHandCursor);
+    navClose->setFocusPolicy(Qt::NoFocus);
+    navClose->setStyleSheet(
+        "QPushButton { background: transparent; color: #5F5E5B; border: none; "
+        "border-radius: 13px; font-size: 17px; padding: 0px; }"
+        "QPushButton:hover { background: #EAEAE6; color: #37352F; }");
+    connect(navClose, &QPushButton::clicked, this, [this]() { setMiniNavOpen(false); });
+    navHdr->addWidget(navTitle, 1);
+    navHdr->addWidget(navClose);
+    navLay->addLayout(navHdr);
+
+    m_miniNavSearch = new QLineEdit(m_miniNavDrawer);
+    m_miniNavSearch->setPlaceholderText("Search notes…");
+    m_miniNavSearch->setClearButtonEnabled(true);
+    m_miniNavSearch->setStyleSheet(
+        "QLineEdit {"
+        "  background: #FFFFFF; color: #37352F; border: 1px solid #E9E8E4;"
+        "  border-radius: 7px; padding: 6px 10px; font-size: 12.5px;"
+        "}"
+        "QLineEdit:focus { border: 1.5px solid #37352F; }");
+    connect(m_miniNavSearch, &QLineEdit::textChanged, this, [this]() {
+        refreshMiniNavTree();
+    });
+    navLay->addWidget(m_miniNavSearch);
+
+    m_miniNavTree = new QTreeWidget(m_miniNavDrawer);
+    m_miniNavTree->setHeaderHidden(true);
+    m_miniNavTree->setIndentation(14);
+    m_miniNavTree->setAnimated(true);
+    m_miniNavTree->setStyleSheet(
+        "QTreeWidget {"
+        "  background: transparent; border: none; outline: none;"
+        "  font-size: 12.5px; color: #37352F;"
+        "}"
+        "QTreeWidget::item { padding: 5px 6px; border-radius: 6px; }"
+        "QTreeWidget::item:hover { background-color: #EFEFED; }"
+        "QTreeWidget::item:selected { background-color: #EAEAE6; color: #37352F; font-weight: 600; }");
+    connect(m_miniNavTree, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem* item) {
+        if (!item) return;
+        const bool isNote = item->data(0, Qt::UserRole + 1).toBool();
+        const QString path = item->data(0, Qt::UserRole).toString();
+        if (isNote && !path.isEmpty()) {
+            openNoteInTab(path);
+        } else if (!isNote) {
+            item->setExpanded(!item->isExpanded());
+        }
+    });
+    navLay->addWidget(m_miniNavTree, 1);
+
+    auto* navFoot = new QHBoxLayout();
+    navFoot->setSpacing(6);
+    auto* newTabNoteBtn = new QPushButton("+ New Note", m_miniNavDrawer);
+    auto* goLibBtn = new QPushButton("Library", m_miniNavDrawer);
+    newTabNoteBtn->setCursor(Qt::PointingHandCursor);
+    goLibBtn->setCursor(Qt::PointingHandCursor);
+    newTabNoteBtn->setFocusPolicy(Qt::NoFocus);
+    goLibBtn->setFocusPolicy(Qt::NoFocus);
+    newTabNoteBtn->setStyleSheet(
+        "QPushButton { background: #37352F; color: #FFFFFF; border: none; "
+        "border-radius: 7px; padding: 6px 10px; font-size: 12px; font-weight: 600; }"
+        "QPushButton:hover { background: #2F2D28; }");
+    goLibBtn->setStyleSheet(
+        "QPushButton { background: #FFFFFF; color: #37352F; border: 1px solid #E9E8E4; "
+        "border-radius: 7px; padding: 6px 10px; font-size: 12px; font-weight: 600; }"
+        "QPushButton:hover { background: #EFEFED; }");
+    connect(newTabNoteBtn, &QPushButton::clicked, this, [this]() {
+        const QString folder = m_currentNotePath.isEmpty()
+                                   ? m_settings.storageRoot()
+                                   : QFileInfo(m_currentNotePath).absolutePath();
+        createNewNoteInFolder(folder);
+    });
+    connect(goLibBtn, &QPushButton::clicked, this, [this]() {
+        setMiniNavOpen(false);
+        returnToLibrary();
+    });
+    navFoot->addWidget(newTabNoteBtn, 1);
+    navFoot->addWidget(goLibBtn);
+    navLay->addLayout(navFoot);
+
+    m_miniNavDrawer->hide();
+    m_miniNavAnim = new QPropertyAnimation(m_miniNavDrawer, "pos", this);
+    m_miniNavAnim->setDuration(180);
+    m_miniNavAnim->setEasingCurve(QEasingCurve::OutCubic);
+    connect(m_miniNavAnim, &QPropertyAnimation::finished, this, [this]() {
+        if (!m_miniNavOpen || !m_noteTabsMode) {
+            m_miniNavDrawer->hide();
+        }
+    });
+}
+
+void MainWindow::setNoteTabsMode(bool enabled) {
+    m_noteTabsMode = enabled;
+    if (m_tabsBtn) {
+        m_tabsBtn->blockSignals(true);
+        m_tabsBtn->setChecked(enabled);
+        m_tabsBtn->setIcon(Icons::makeTabsToolIcon(enabled));
+        m_tabsBtn->blockSignals(false);
+    }
+    if (!enabled) {
+        setMiniNavOpen(false);
+    } else if (!m_currentNotePath.isEmpty()) {
+        bool exists = false;
+        const QString clean = QDir::cleanPath(m_currentNotePath);
+        for (const OpenNoteTab& t : m_openTabs) {
+            if (QDir::cleanPath(t.filePath) == clean) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) {
+            m_openTabs.append(OpenNoteTab{clean, m_currentNoteTitle});
+        }
+        rebuildNoteTabs();
+    }
+    if (m_tabBar) {
+        m_tabBar->setVisible(enabled);
+    }
+    repositionOverlays();
+}
+
+void MainWindow::setMiniNavOpen(bool open) {
+    if (!m_miniNavDrawer || !m_miniNavAnim) {
+        return;
+    }
+    if (open && !m_noteTabsMode) {
+        return;
+    }
+    if (open) {
+        refreshMiniNavTree();
+    }
+    if (m_miniNavOpen == open) {
+        if (m_miniNavToggleBtn) m_miniNavToggleBtn->setChecked(open);
+        return;
+    }
+    m_miniNavOpen = open;
+    if (m_miniNavToggleBtn) {
+        m_miniNavToggleBtn->setChecked(open);
+    }
+    const int navTop = kTabBarHeight + 8;
+    const int maxNavH = std::max(220, m_workspace->height() - navTop - kDrawerBottomMargin);
+    m_miniNavDrawer->setFixedHeight(maxNavH);
+
+    const QPoint openPos(8, navTop);
+    const QPoint closedPos(-m_miniNavDrawer->width() - 16, navTop);
+
+    m_miniNavAnim->stop();
+    if (open) {
+        if (!m_miniNavDrawer->isVisible()) {
+            m_miniNavDrawer->move(closedPos);
+            m_miniNavDrawer->show();
+        }
+        m_miniNavDrawer->raise();
+        m_miniNavAnim->setEasingCurve(QEasingCurve::OutCubic);
+        m_miniNavAnim->setStartValue(m_miniNavDrawer->pos());
+        m_miniNavAnim->setEndValue(openPos);
+    } else {
+        m_miniNavAnim->setEasingCurve(QEasingCurve::InCubic);
+        m_miniNavAnim->setStartValue(m_miniNavDrawer->pos());
+        m_miniNavAnim->setEndValue(closedPos);
+    }
+    m_miniNavAnim->start();
+}
+
+void MainWindow::rebuildNoteTabs() {
+    if (!m_tabsLayout || !m_tabsContainer) {
+        return;
+    }
+    while (m_tabsLayout->count() > 0) {
+        QLayoutItem* it = m_tabsLayout->takeAt(0);
+        if (QWidget* w = it->widget()) {
+            w->deleteLater();
+        }
+        delete it;
+    }
+
+    const QString curClean = QDir::cleanPath(m_currentNotePath);
+    for (int i = 0; i < m_openTabs.size(); ++i) {
+        const OpenNoteTab& tab = m_openTabs[i];
+        const bool isActive = (QDir::cleanPath(tab.filePath) == curClean);
+
+        auto* chip = new QFrame(m_tabsContainer);
+        chip->setFixedHeight(31);
+        chip->setStyleSheet(
+            isActive
+                ? "QFrame { background-color: #FFFFFF; border: 1px solid #E9E8E4; border-bottom: none;"
+                  "  border-top-left-radius: 8px; border-top-right-radius: 8px; }"
+                : "QFrame { background-color: transparent; border: 1px solid transparent;"
+                  "  border-top-left-radius: 8px; border-top-right-radius: 8px; }"
+                  "QFrame:hover { background-color: #EFEFED; }");
+        auto* cl = new QHBoxLayout(chip);
+        cl->setContentsMargins(10, 0, 6, 0);
+        cl->setSpacing(4);
+
+        auto* titleBtn = new QPushButton(chip);
+        const QString display = titleBtn->fontMetrics().elidedText(
+            tab.title.isEmpty() ? "Untitled" : tab.title, Qt::ElideRight, 150);
+        titleBtn->setText(display);
+        titleBtn->setToolTip(tab.title);
+        titleBtn->setCursor(Qt::PointingHandCursor);
+        titleBtn->setFocusPolicy(Qt::NoFocus);
+        titleBtn->setStyleSheet(
+            isActive
+                ? "QPushButton { background: transparent; border: none; color: #37352F; "
+                  "font-size: 12px; font-weight: 700; padding: 0px 2px; }"
+                : "QPushButton { background: transparent; border: none; color: #5F5E5B; "
+                  "font-size: 12px; font-weight: 500; padding: 0px 2px; }"
+                  "QPushButton:hover { color: #37352F; }");
+        connect(titleBtn, &QPushButton::clicked, this, [this, i]() { activateTab(i); });
+
+        auto* closeBtn = new QPushButton("×", chip);
+        closeBtn->setFixedSize(20, 20);
+        closeBtn->setCursor(Qt::PointingHandCursor);
+        closeBtn->setFocusPolicy(Qt::NoFocus);
+        closeBtn->setToolTip("Close tab (Ctrl+W)");
+        closeBtn->setStyleSheet(
+            "QPushButton { background: transparent; border: none; border-radius: 10px; "
+            "color: #9B9A97; font-size: 13px; padding: 0px; }"
+            "QPushButton:hover { background: #E9E8E4; color: #37352F; }");
+        connect(closeBtn, &QPushButton::clicked, this, [this, i]() { closeTab(i); });
+
+        cl->addWidget(titleBtn);
+        cl->addWidget(closeBtn);
+        m_tabsLayout->addWidget(chip);
+    }
+    m_tabsLayout->addStretch(1);
+}
+
+void MainWindow::populateMiniNavFolder(QTreeWidgetItem* parentItem, const QString& folderPath,
+                                       const QString& filterLower, bool& anyMatch) {
+    const QString curClean = QDir::cleanPath(m_currentNotePath);
+    const QList<NoteStorage::NoteSummary> notes = NoteStorage::listNotes(folderPath, false);
+    for (const auto& n : notes) {
+        if (!filterLower.isEmpty() && !n.title.toLower().contains(filterLower)) {
+            continue;
+        }
+        anyMatch = true;
+        auto* item = parentItem
+                         ? new QTreeWidgetItem(parentItem)
+                         : new QTreeWidgetItem(m_miniNavTree);
+        item->setText(0, QString(n.hasPdf ? "📕 %1" : "📄 %1").arg(n.title));
+        item->setData(0, Qt::UserRole, QDir::cleanPath(n.filePath));
+        item->setData(0, Qt::UserRole + 1, true);
+        if (QDir::cleanPath(n.filePath) == curClean) {
+            m_miniNavTree->setCurrentItem(item);
+        }
+    }
+
+    const QStringList subs = NoteStorage::listSubfolders(folderPath);
+    for (const QString& sub : subs) {
+        const auto meta = NoteStorage::readFolderMeta(sub);
+        auto* fItem = parentItem
+                          ? new QTreeWidgetItem(parentItem)
+                          : new QTreeWidgetItem(m_miniNavTree);
+        fItem->setText(0, QString("📁 %1").arg(meta.name));
+        fItem->setData(0, Qt::UserRole, QDir::cleanPath(sub));
+        fItem->setData(0, Qt::UserRole + 1, false);
+        bool childMatch = false;
+        populateMiniNavFolder(fItem, sub, filterLower, childMatch);
+        if (!filterLower.isEmpty() && !childMatch) {
+            delete fItem;
+        } else {
+            anyMatch = anyMatch || childMatch || filterLower.isEmpty();
+            fItem->setExpanded(!filterLower.isEmpty() || childMatch);
+        }
+    }
+}
+
+void MainWindow::refreshMiniNavTree() {
+    if (!m_miniNavTree) {
+        return;
+    }
+    m_miniNavTree->clear();
+    const QString filterLower = m_miniNavSearch ? m_miniNavSearch->text().trimmed().toLower() : QString();
+    bool any = false;
+    populateMiniNavFolder(nullptr, m_settings.storageRoot(), filterLower, any);
+}
+
+void MainWindow::openNoteInTab(const QString& filePath) {
+    if (filePath.isEmpty()) {
+        return;
+    }
+    const QString clean = QDir::cleanPath(filePath);
+    if (clean == QDir::cleanPath(m_currentNotePath)) {
+        setMiniNavOpen(false);
+        return;
+    }
+    openNoteFile(clean);
+    setMiniNavOpen(false);
+}
+
+void MainWindow::activateTab(int index) {
+    if (index < 0 || index >= m_openTabs.size()) {
+        return;
+    }
+    const QString targetPath = m_openTabs[index].filePath;
+    if (QDir::cleanPath(targetPath) == QDir::cleanPath(m_currentNotePath)) {
+        return;
+    }
+    openNoteFile(targetPath);
+}
+
+void MainWindow::closeTab(int index) {
+    if (index < 0 || index >= m_openTabs.size()) {
+        return;
+    }
+    const QString closingPath = QDir::cleanPath(m_openTabs[index].filePath);
+    const bool wasActive = (closingPath == QDir::cleanPath(m_currentNotePath));
+    m_openTabs.removeAt(index);
+
+    if (m_openTabs.isEmpty()) {
+        rebuildNoteTabs();
+        if (wasActive) {
+            returnToLibrary();
+        }
+        return;
+    }
+
+    if (wasActive) {
+        const int nextIdx = std::min(index, static_cast<int>(m_openTabs.size()) - 1);
+        openNoteFile(m_openTabs[nextIdx].filePath);
+    } else {
+        rebuildNoteTabs();
+    }
+}
+
+void MainWindow::cycleTab(int delta) {
+    if (m_openTabs.size() <= 1) {
+        return;
+    }
+    const QString curClean = QDir::cleanPath(m_currentNotePath);
+    int curIdx = 0;
+    for (int i = 0; i < m_openTabs.size(); ++i) {
+        if (QDir::cleanPath(m_openTabs[i].filePath) == curClean) {
+            curIdx = i;
+            break;
+        }
+    }
+    const int n = static_cast<int>(m_openTabs.size());
+    const int nextIdx = (curIdx + delta % n + n) % n;
+    activateTab(nextIdx);
 }
 
 void MainWindow::createNewNoteInFolder(const QString& folderPath) {
@@ -2186,8 +2716,16 @@ void MainWindow::renameCurrentNote() {
     saveCurrentNote();
     QString outPath;
     if (NoteStorage::renameNote(m_currentNotePath, newTitle.trimmed(), outPath)) {
-        m_currentNotePath = outPath;
+        const QString oldClean = QDir::cleanPath(m_currentNotePath);
+        m_currentNotePath = QDir::cleanPath(outPath);
         m_currentNoteTitle = newTitle.trimmed();
+        for (OpenNoteTab& t : m_openTabs) {
+            if (QDir::cleanPath(t.filePath) == oldClean) {
+                t.filePath = m_currentNotePath;
+                t.title = m_currentNoteTitle;
+            }
+        }
+        rebuildNoteTabs();
         updateNoteTitleDisplay();
         m_canvas->showToastMessage("Note renamed");
     } else {
@@ -2290,6 +2828,9 @@ void MainWindow::returnToLibrary() {
     m_autoSaveTimer.stop();
     if (!m_currentNotePath.isEmpty()) {
         saveCurrentNote();
+    }
+    if (m_miniNavOpen) {
+        setMiniNavOpen(false);
     }
     if (m_drawerOpen) {
         setDrawerOpen(false);
@@ -2432,6 +2973,9 @@ void MainWindow::openExportDialog() {
 void MainWindow::openPageManager() {
     if (!m_canvas || !m_canvas->isFinitePageMode()) {
         return;
+    }
+    if (m_miniNavOpen) {
+        setMiniNavOpen(false);
     }
     if (m_drawerOpen) {
         setDrawerOpen(false);

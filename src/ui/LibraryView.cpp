@@ -979,20 +979,20 @@ LibraryView::LibraryView(AppSettings* settings, QWidget* parent)
 }
 
 void LibraryView::buildUi() {
-    setStyleSheet("LibraryView { background-color: #F8FAFC; }");
+    setStyleSheet("LibraryView { background-color: #FFFFFF; }");
 
     auto* rootLayout = new QHBoxLayout(this);
     rootLayout->setContentsMargins(0, 0, 0, 0);
     rootLayout->setSpacing(0);
 
-    // ─── Left Sidebar (Design 1: Crisp White Studio Sidebar) ─────────────────
+    // ─── Left Sidebar (Notion Classic: Warm #F7F6F3 Studio Sidebar) ──────────
     auto* sidebar = new QFrame(this);
     sidebar->setObjectName("librarySidebar");
     sidebar->setFixedWidth(252);
     sidebar->setStyleSheet(
         "QFrame#librarySidebar {"
-        "  background-color: #FFFFFF;"
-        "  border-right: 1px solid #E2E8F0;"
+        "  background-color: #F7F6F3;"
+        "  border-right: 1px solid #E9E8E4;"
         "}");
 
     auto* sideLay = new QVBoxLayout(sidebar);
@@ -1025,9 +1025,9 @@ void LibraryView::buildUi() {
     brandTextCol->setContentsMargins(0, 0, 0, 0);
     brandTextCol->setSpacing(1);
     auto* brandTitle = new QLabel("Scripta", sidebar);
-    brandTitle->setStyleSheet("color: #0F172A; font-size: 16px; font-weight: 800; background: transparent;");
+    brandTitle->setStyleSheet("color: #37352F; font-size: 15px; font-weight: 700; background: transparent;");
     m_brandSubLabel = new QLabel("Local Notes", sidebar);
-    m_brandSubLabel->setStyleSheet("color: #64748B; font-size: 11px; background: transparent;");
+    m_brandSubLabel->setStyleSheet("color: #787774; font-size: 11px; background: transparent;");
     brandTextCol->addWidget(brandTitle);
     brandTextCol->addWidget(m_brandSubLabel);
     brandRow->addWidget(logoBadge);
@@ -1038,16 +1038,16 @@ void LibraryView::buildUi() {
     const QString navBtnStyle =
         "QPushButton {"
         "  text-align: left;"
-        "  padding: 9px 12px;"
-        "  border-radius: 10px;"
+        "  padding: 7px 10px;"
+        "  border-radius: 7px;"
         "  border: none;"
         "  font-size: 13px;"
-        "  font-weight: 600;"
-        "  color: #334155;"
+        "  font-weight: 500;"
+        "  color: #5F5E5B;"
         "  background: transparent;"
         "}"
-        "QPushButton:hover { background-color: #F1F5F9; color: #0F172A; }"
-        "QPushButton:checked { background-color: #EFF6FF; color: #1D4ED8; font-weight: 700; }";
+        "QPushButton:hover { background-color: #EFEFED; color: #37352F; }"
+        "QPushButton:checked { background-color: #EAEAE6; color: #37352F; font-weight: 600; }";
 
     m_allNotesBtn = new QPushButton("Home", sidebar);
     m_allNotesBtn->setCheckable(true);
@@ -1088,7 +1088,7 @@ void LibraryView::buildUi() {
 
     auto* divLine = new QFrame(sidebar);
     divLine->setFixedHeight(1);
-    divLine->setStyleSheet("background-color: #F1F5F9;");
+    divLine->setStyleSheet("background-color: #E9E8E4;");
     sideLay->addWidget(divLine);
 
     // Folders section header
@@ -1096,21 +1096,21 @@ void LibraryView::buildUi() {
     foldersRow->setContentsMargins(4, 2, 0, 0);
     auto* foldersLbl = new QLabel("FOLDERS", sidebar);
     foldersLbl->setStyleSheet(
-        "color: #94A3B8; font-size: 10px; font-weight: 700; letter-spacing: 0.7px; background: transparent;");
+        "color: #9B9A97; font-size: 10px; font-weight: 700; letter-spacing: 0.7px; background: transparent;");
     m_newFolderBtn = new QPushButton("+ New", sidebar);
     m_newFolderBtn->setCursor(Qt::PointingHandCursor);
     m_newFolderBtn->setFocusPolicy(Qt::NoFocus);
     m_newFolderBtn->setStyleSheet(
         "QPushButton {"
         "  background: transparent;"
-        "  color: #2563EB;"
+        "  color: #5F5E5B;"
         "  border: none;"
         "  border-radius: 6px;"
         "  padding: 2px 7px;"
         "  font-size: 12px;"
-        "  font-weight: 700;"
+        "  font-weight: 600;"
         "}"
-        "QPushButton:hover { background: #EFF6FF; }");
+        "QPushButton:hover { background: #EFEFED; color: #37352F; }");
     connect(m_newFolderBtn, &QPushButton::clicked, this, [this]() {
         createFolderIn(activeTargetFolder());
     });
@@ -1136,14 +1136,14 @@ void LibraryView::buildUi() {
         "  border: none;"
         "  outline: none;"
         "  font-size: 13px;"
-        "  color: #1E293B;"
+        "  color: #37352F;"
         "}"
         "QTreeWidget::item {"
         "  padding: 5px 6px;"
-        "  border-radius: 8px;"
+        "  border-radius: 6px;"
         "}"
-        "QTreeWidget::item:hover { background-color: #F1F5F9; }"
-        "QTreeWidget::item:selected { background-color: #EFF6FF; color: #1D4ED8; font-weight: 700; }");
+        "QTreeWidget::item:hover { background-color: #EFEFED; }"
+        "QTreeWidget::item:selected { background-color: #EAEAE6; color: #37352F; font-weight: 600; }");
     QScroller::grabGesture(m_folderTree->viewport(), QScroller::TouchGesture);
 
     connect(m_folderTree, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem* item) {
@@ -1189,9 +1189,9 @@ void LibraryView::buildUi() {
     storageCard->setObjectName("storageCard");
     storageCard->setStyleSheet(
         "QFrame#storageCard {"
-        "  background-color: #F8FAFC;"
-        "  border: 1px solid #E2E8F0;"
-        "  border-radius: 12px;"
+        "  background-color: #FFFFFF;"
+        "  border: 1px solid #E9E8E4;"
+        "  border-radius: 10px;"
         "}");
     auto* scLay = new QVBoxLayout(storageCard);
     scLay->setContentsMargins(10, 9, 10, 9);
@@ -1227,15 +1227,15 @@ void LibraryView::buildUi() {
     auto* openDirBtn = new QPushButton("Open", storageCard);
     const QString smallBtnStyle =
         "QPushButton {"
-        "  background-color: #FFFFFF;"
-        "  color: #1E293B;"
-        "  border: 1px solid #CBD5E1;"
-        "  border-radius: 7px;"
+        "  background-color: #F7F6F3;"
+        "  color: #37352F;"
+        "  border: 1px solid #E9E8E4;"
+        "  border-radius: 6px;"
         "  padding: 4px 8px;"
         "  font-size: 11px;"
         "  font-weight: 600;"
         "}"
-        "QPushButton:hover { background-color: #EFF6FF; border-color: #93C5FD; color: #1D4ED8; }";
+        "QPushButton:hover { background-color: #EFEFED; border-color: #DCDAD3; }";
     for (auto* b : {changeBtn, openDirBtn}) {
         b->setCursor(Qt::PointingHandCursor);
         b->setFocusPolicy(Qt::NoFocus);
@@ -1256,20 +1256,20 @@ void LibraryView::buildUi() {
     sideLay->addWidget(storageCard);
     rootLayout->addWidget(sidebar);
 
-    // ─── Right Main Shelf Area (Design 1: #F8FAFC Studio Shelf) ──────────────
+    // ─── Right Main Shelf Area (Notion Classic: Crisp White Workspace) ───────
     auto* mainPanel = new QWidget(this);
-    mainPanel->setStyleSheet("background-color: #F8FAFC;");
+    mainPanel->setStyleSheet("background-color: #FFFFFF;");
     auto* mainLay = new QVBoxLayout(mainPanel);
     mainLay->setContentsMargins(0, 0, 0, 0);
     mainLay->setSpacing(0);
 
-    // Crisp White Top Header Bar
+    // Whisper-thin Notion Top Breadcrumb Bar
     auto* headerBar = new QFrame(mainPanel);
     headerBar->setObjectName("libraryHeader");
     headerBar->setStyleSheet(
         "QFrame#libraryHeader {"
         "  background-color: #FFFFFF;"
-        "  border-bottom: 1px solid #E2E8F0;"
+        "  border-bottom: 1px solid #EFEFED;"
         "}");
     auto* hLay = new QHBoxLayout(headerBar);
     hLay->setContentsMargins(24, 13, 16, 13);
@@ -1284,8 +1284,8 @@ void LibraryView::buildUi() {
 
     m_countLabel = new QLabel("0 notes", headerBar);
     m_countLabel->setStyleSheet(
-        "color: #64748B; font-size: 11px; font-weight: 600; background: #F1F5F9; "
-        "border-radius: 10px; padding: 3px 10px;");
+        "color: #787774; font-size: 11px; font-weight: 600; background: #F7F6F3; "
+        "border: 1px solid #E9E8E4; border-radius: 8px; padding: 2px 9px;");
     hLay->addWidget(m_countLabel);
 
     hLay->addStretch(1);
@@ -1296,14 +1296,14 @@ void LibraryView::buildUi() {
     m_searchEdit->setFixedWidth(220);
     m_searchEdit->setStyleSheet(
         "QLineEdit {"
-        "  background-color: #F1F5F9;"
-        "  color: #0F172A;"
-        "  border: 1px solid transparent;"
-        "  border-radius: 18px;"
-        "  padding: 7px 14px;"
+        "  background-color: #F7F6F3;"
+        "  color: #37352F;"
+        "  border: 1px solid #E9E8E4;"
+        "  border-radius: 8px;"
+        "  padding: 6px 12px;"
         "  font-size: 13px;"
         "}"
-        "QLineEdit:focus { border: 1.5px solid #2563EB; background-color: #FFFFFF; }");
+        "QLineEdit:focus { border: 1.5px solid #37352F; background-color: #FFFFFF; }");
     connect(m_searchEdit, &QLineEdit::textChanged, this, [this]() {
         relayoutShelf();
     });
@@ -1314,15 +1314,15 @@ void LibraryView::buildUi() {
     m_importPdfBtn->setFocusPolicy(Qt::NoFocus);
     m_importPdfBtn->setStyleSheet(
         "QPushButton {"
-        "  background-color: #F1F5F9;"
-        "  color: #0F172A;"
-        "  border: 1px solid #E2E8F0;"
-        "  border-radius: 18px;"
-        "  padding: 8px 15px;"
+        "  background-color: #F7F6F3;"
+        "  color: #37352F;"
+        "  border: 1px solid #E9E8E4;"
+        "  border-radius: 8px;"
+        "  padding: 7px 13px;"
         "  font-size: 13px;"
-        "  font-weight: 600;"
+        "  font-weight: 500;"
         "}"
-        "QPushButton:hover { background-color: #E2E8F0; }");
+        "QPushButton:hover { background-color: #EFEFED; }");
     connect(m_importPdfBtn, &QPushButton::clicked, this, [this]() {
         emit importPdfRequested(activeTargetFolder());
     });
@@ -1334,15 +1334,15 @@ void LibraryView::buildUi() {
     m_importOneNoteBtn->setToolTip("Import notebooks, sections, or pages directly from Microsoft OneNote");
     m_importOneNoteBtn->setStyleSheet(
         "QPushButton {"
-        "  background-color: #F5F3FF;"
-        "  color: #6D28D9;"
-        "  border: 1px solid #DDD6FE;"
-        "  border-radius: 18px;"
-        "  padding: 8px 15px;"
+        "  background-color: #F7F6F3;"
+        "  color: #37352F;"
+        "  border: 1px solid #E9E8E4;"
+        "  border-radius: 8px;"
+        "  padding: 7px 13px;"
         "  font-size: 13px;"
-        "  font-weight: 700;"
+        "  font-weight: 500;"
         "}"
-        "QPushButton:hover { background-color: #EDE9FE; border-color: #C4B5FD; color: #5B21B6; }");
+        "QPushButton:hover { background-color: #EFEFED; }");
     connect(m_importOneNoteBtn, &QPushButton::clicked, this, [this]() {
         emit importOneNoteRequested(activeTargetFolder());
     });
@@ -1353,15 +1353,15 @@ void LibraryView::buildUi() {
     m_newNoteBtn->setFocusPolicy(Qt::NoFocus);
     m_newNoteBtn->setStyleSheet(
         "QPushButton {"
-        "  background-color: #2563EB;"
+        "  background-color: #37352F;"
         "  color: #FFFFFF;"
         "  border: none;"
-        "  border-radius: 18px;"
-        "  padding: 8px 16px;"
+        "  border-radius: 8px;"
+        "  padding: 7px 14px;"
         "  font-size: 13px;"
-        "  font-weight: 700;"
+        "  font-weight: 600;"
         "}"
-        "QPushButton:hover { background-color: #1D4ED8; }");
+        "QPushButton:hover { background-color: #2F2D28; }");
     connect(m_newNoteBtn, &QPushButton::clicked, this, [this]() {
         emit newNoteRequested(activeTargetFolder());
     });
@@ -1395,11 +1395,11 @@ void LibraryView::buildUi() {
     m_fullscreenBtn->setToolTip("Toggle Full Screen (F11)");
     m_fullscreenBtn->setStyleSheet(
         "QPushButton {"
-        "  background-color: rgba(31, 41, 55, 175);"
+        "  background-color: rgba(55, 53, 47, 195);"
         "  border: none;"
         "  border-radius: 18px;"
         "}"
-        "QPushButton:hover { background-color: rgba(31, 41, 55, 220); }");
+        "QPushButton:hover { background-color: #37352F; }");
     connect(m_fullscreenBtn, &QPushButton::clicked, this, &LibraryView::fullScreenToggleRequested);
     hLay->addWidget(m_fullscreenBtn);
 
@@ -1410,14 +1410,15 @@ void LibraryView::buildUi() {
     m_scrollArea->setWidgetResizable(true);
     m_scrollArea->setFrameShape(QFrame::NoFrame);
     m_scrollArea->setStyleSheet(
-        "QScrollArea { background-color: #F8FAFC; border: none; }"
+        "QScrollArea { background-color: #FFFFFF; border: none; }"
         "QScrollBar:vertical { background: transparent; width: 8px; margin: 4px 2px; }"
-        "QScrollBar::handle:vertical { background: #CBD5E1; border-radius: 4px; min-height: 28px; }"
+        "QScrollBar::handle:vertical { background: #DCDAD3; border-radius: 4px; min-height: 28px; }"
+        "QScrollBar::handle:vertical:hover { background: #BFBCB4; }"
         "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }");
     QScroller::grabGesture(m_scrollArea->viewport(), QScroller::TouchGesture);
 
     m_shelfHost = new QWidget(m_scrollArea);
-    m_shelfHost->setStyleSheet("background-color: #F8FAFC;");
+    m_shelfHost->setStyleSheet("background-color: #FFFFFF;");
     m_shelfLayout = new QVBoxLayout(m_shelfHost);
     m_shelfLayout->setContentsMargins(26, 22, 26, 32);
     m_shelfLayout->setSpacing(22);
@@ -1443,14 +1444,14 @@ void LibraryView::buildUi() {
     auto* fHeader = new QHBoxLayout();
     auto* fLbl = new QLabel("FOLDERS", m_foldersSection);
     fLbl->setStyleSheet(
-        "color: #94A3B8; font-size: 11px; font-weight: 800; letter-spacing: 0.8px; background: transparent;");
+        "color: #9B9A97; font-size: 11px; font-weight: 700; letter-spacing: 0.8px; background: transparent;");
     m_foldersAddBtn = new QPushButton("+ New Folder", m_foldersSection);
     m_foldersAddBtn->setCursor(Qt::PointingHandCursor);
     m_foldersAddBtn->setFocusPolicy(Qt::NoFocus);
     m_foldersAddBtn->setStyleSheet(
-        "QPushButton { background: transparent; color: #2563EB; border: none; "
-        "font-size: 12px; font-weight: 700; padding: 2px 6px; border-radius: 6px; }"
-        "QPushButton:hover { background: #EFF6FF; }");
+        "QPushButton { background: transparent; color: #5F5E5B; border: none; "
+        "font-size: 12px; font-weight: 600; padding: 2px 6px; border-radius: 6px; }"
+        "QPushButton:hover { background: #EFEFED; color: #37352F; }");
     connect(m_foldersAddBtn, &QPushButton::clicked, this, [this]() {
         createFolderIn(activeTargetFolder());
     });
@@ -1476,7 +1477,7 @@ void LibraryView::buildUi() {
 
     m_notesSectionLabel = new QLabel("NOTEBOOKS", m_notesSection);
     m_notesSectionLabel->setStyleSheet(
-        "color: #94A3B8; font-size: 11px; font-weight: 800; letter-spacing: 0.8px; background: transparent;");
+        "color: #9B9A97; font-size: 11px; font-weight: 700; letter-spacing: 0.8px; background: transparent;");
     nSecLay->addWidget(m_notesSectionLabel);
 
     m_notesGrid = new QGridLayout();
@@ -1642,11 +1643,11 @@ void LibraryView::rebuildBreadcrumbs() {
         btn->setFocusPolicy(Qt::NoFocus);
         btn->setStyleSheet(
             active
-                ? "QPushButton { background: transparent; border: none; color: #0F172A; "
-                  "font-size: 18px; font-weight: 800; padding: 2px 4px; }"
-                : "QPushButton { background: transparent; border: none; color: #64748B; "
-                  "font-size: 16px; font-weight: 600; padding: 2px 4px; border-radius: 6px; }"
-                  "QPushButton:hover { color: #2563EB; background: #EFF6FF; }");
+                ? "QPushButton { background: transparent; border: none; color: #37352F; "
+                  "font-size: 17px; font-weight: 700; padding: 2px 4px; }"
+                : "QPushButton { background: transparent; border: none; color: #787774; "
+                  "font-size: 15px; font-weight: 500; padding: 2px 4px; border-radius: 6px; }"
+                  "QPushButton:hover { color: #37352F; background: #EFEFED; }");
         if (!active && onClick) {
             connect(btn, &QPushButton::clicked, this, std::move(onClick));
         }

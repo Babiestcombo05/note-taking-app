@@ -159,8 +159,9 @@ OneNoteImportDialog::OneNoteImportDialog(const QString& targetFolder, QWidget* p
     // Options Row
     auto* optRow = new QHBoxLayout();
     optRow->setSpacing(16);
-    m_createFoldersCb = new QCheckBox("Create folders for Notebooks & Sections", this);
-    m_createFoldersCb->setChecked(true);
+    m_createFoldersCb = new QCheckBox("Also create Notebook & Section subfolders", this);
+    m_createFoldersCb->setChecked(false);
+    m_createFoldersCb->setToolTip("Off by default: imported notes are saved directly into the current folder without creating extra folders.");
     m_createFoldersCb->setStyleSheet("QCheckBox { font-size: 12px; color: #1E293B; font-weight: 600; }");
 
     m_includeTextCb = new QCheckBox("Include typed text blocks", this);
@@ -418,6 +419,7 @@ void OneNoteImportDialog::runImport() {
 
     int totalStrokes = 0;
     int totalImages = 0;
+    int totalVectorPdfPages = 0;
     int failures = 0;
     QString lastError;
     m_importedPaths.clear();
@@ -465,6 +467,7 @@ void OneNoteImportDialog::runImport() {
             m_importedPaths.append(savePath);
             totalStrokes += st.strokeCount;
             totalImages += st.imageCount;
+            totalVectorPdfPages += st.vectorPdfPageCount;
         } else {
             ++failures;
             lastError = "Failed to save " + savePath;
@@ -494,13 +497,16 @@ void OneNoteImportDialog::runImport() {
         return;
     }
 
-    QString summary = QString("Successfully imported %1 page%2 (%3 editable stroke%4, %5 image%6)!")
+    QString summary = QString("Successfully imported %1 page%2 (%3 editable stroke%4, %5 image%6%7)!")
                           .arg(m_importedPaths.size())
                           .arg(m_importedPaths.size() == 1 ? "" : "s")
                           .arg(totalStrokes)
                           .arg(totalStrokes == 1 ? "" : "s")
                           .arg(totalImages)
-                          .arg(totalImages == 1 ? "" : "s");
+                          .arg(totalImages == 1 ? "" : "s")
+                          .arg(totalVectorPdfPages > 0
+                                   ? QString(" — %1 live vector PDF").arg(totalVectorPdfPages)
+                                   : QString());
     if (failures > 0) {
         summary += QString("\n\n(%1 page%2 could not be imported: %3)")
                        .arg(failures).arg(failures == 1 ? "" : "s").arg(lastError);

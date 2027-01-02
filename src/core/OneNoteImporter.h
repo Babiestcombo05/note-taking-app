@@ -41,6 +41,7 @@ struct NotebookInfo {
 struct ImportStats {
     int strokeCount = 0;
     int imageCount = 0;
+    int vectorPdfPageCount = 0;
     int textBlockCount = 0;
 };
 

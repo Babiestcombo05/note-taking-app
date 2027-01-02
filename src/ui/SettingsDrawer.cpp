@@ -12,17 +12,24 @@
 #include <QEvent>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QPushButton>
+#include <QResizeEvent>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QScrollEvent>
+#include <QScrollPrepareEvent>
 #include <QScroller>
 #include <QScrollerProperties>
+#include <QShowEvent>
 #include <QSlider>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 
 #include <algorithm>
+#include <cmath>
 
 namespace {
 // Prevents 2-finger trackpad / mouse-wheel scrolling from accidentally altering
@@ -40,52 +47,238 @@ protected:
         return QObject::eventFilter(watched, event);
     }
 };
+
+// Dedicated QScrollArea subclass that locks Note Settings strictly to UP/DOWN
+// movement only — across mouse wheel, 2-finger trackpad (even diagonal swipes),
+// touch/mouse kinetic QScroller drags, keyboard arrows, and layout resizes.
+class VerticalOnlyScrollArea : public QScrollArea {
+public:
+    explicit VerticalOnlyScrollArea(QWidget* parent = nullptr) : QScrollArea(parent) {
+        setWidgetResizable(true);
+        setFrameShape(QFrame::NoFrame);
+        setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        verticalScrollBar()->setSingleStep(16);
+
+        auto* hb = horizontalScrollBar();
+        hb->setRange(0, 0);
+        hb->setValue(0);
+        connect(hb, &QScrollBar::rangeChanged, this, [this](int minVal, int maxVal) {
+            if (minVal != 0 || maxVal != 0) {
+                QScrollBar* bar = horizontalScrollBar();
+                bar->blockSignals(true);
+                bar->setRange(0, 0);
+                bar->setValue(0);
+                bar->blockSignals(false);
+            }
+        });
+        connect(hb, &QScrollBar::valueChanged, this, [this](int val) {
+            if (val != 0) {
+                QScrollBar* bar = horizontalScrollBar();
+                bar->blockSignals(true);
+                bar->setValue(0);
+                bar->blockSignals(false);
+            }
+        });
+    }
+
+    void syncContentWidth() {
+        if (QWidget* w = widget()) {
+            const int vw = viewport() ? viewport()->width() : 0;
+            if (vw > 0 && (w->minimumWidth() != vw || w->maximumWidth() != vw)) {
+                w->setFixedWidth(vw);
+            }
+        }
+        if (QScrollBar* hb = horizontalScrollBar()) {
+            if (hb->minimum() != 0 || hb->maximum() != 0 || hb->value() != 0) {
+                hb->blockSignals(true);
+                hb->setRange(0, 0);
+                hb->setValue(0);
+                hb->blockSignals(false);
+            }
+        }
+    }
+
+protected:
+    void resizeEvent(QResizeEvent* event) override {
+        QScrollArea::resizeEvent(event);
+        syncContentWidth();
+    }
+
+    void showEvent(QShowEvent* event) override {
+        QScrollArea::showEvent(event);
+        syncContentWidth();
+    }
+
+    void wheelEvent(QWheelEvent* event) override {
+        // Strictly vertical scrolling ONLY: strip all horizontal wheel / trackpad delta!
+        auto* vb = verticalScrollBar();
+        const QPoint px = event->pixelDelta();
+        const QPoint ang = event->angleDelta();
+        if (!px.isNull()) {
+            if (px.y() != 0) {
+                vb->setValue(vb->value() - px.y());
+            }
+            event->accept();
+            return;
+        }
+        if (ang.y() != 0) {
+            const qreal deltaPx = (ang.y() / 120.0) * (vb->singleStep() * 3.0);
+            int step = qRound(deltaPx);
+            if (step == 0) {
+                step = (ang.y() > 0) ? 1 : -1;
+            }
+            vb->setValue(vb->value() - step);
+        }
+        event->accept();
+    }
+
+    void keyPressEvent(QKeyEvent* event) override {
+        if (event->key() == Qt::Key_Left || event->key() == Qt::Key_Right) {
+            event->accept();
+            return;
+        }
+        QScrollArea::keyPressEvent(event);
+    }
+
+    bool viewportEvent(QEvent* event) override {
+        if (event->type() == QEvent::Resize || event->type() == QEvent::LayoutRequest) {
+            const bool res = QScrollArea::viewportEvent(event);
+            syncContentWidth();
+            return res;
+        }
+        if (event->type() == QEvent::ScrollPrepare) {
+            const bool res = QScrollArea::viewportEvent(event);
+            auto* sp = static_cast<QScrollPrepareEvent*>(event);
+            QRectF range = sp->contentPosRange();
+            range.setLeft(0.0);
+            range.setWidth(0.0);
+            sp->setContentPosRange(range);
+            sp->setContentPos(QPointF(0.0, sp->contentPos().y()));
+            return res;
+        }
+        if (event->type() == QEvent::Scroll) {
+            auto* se = static_cast<QScrollEvent*>(event);
+            if (se->contentPos().x() != 0.0 || se->overshootDistance().x() != 0.0) {
+                QScrollEvent vertScroll(
+                    QPointF(0.0, se->contentPos().y()),
+                    QPointF(0.0, se->overshootDistance().y()),
+                    se->scrollState());
+                return QScrollArea::viewportEvent(&vertScroll);
+            }
+        }
+        return QScrollArea::viewportEvent(event);
+    }
+};
+
+// Allows a single wide section inside SettingsDrawer to scroll horizontally on its own
+// dedicated scrollbar without ever letting the main drawer drift sideways!
+class HorizontalSectionWheelBridge : public QObject {
+public:
+    explicit HorizontalSectionWheelBridge(QScrollArea* area)
+        : QObject(area), m_area(area) {}
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if (event->type() == QEvent::Wheel && m_area) {
+            auto* we = static_cast<QWheelEvent*>(event);
+            const QPoint px = we->pixelDelta();
+            const QPoint ang = we->angleDelta();
+            const bool mostlyVertical =
+                (!px.isNull() && std::abs(px.y()) >= std::abs(px.x())) ||
+                (px.isNull() && std::abs(ang.y()) >= std::abs(ang.x()));
+            if (mostlyVertical) {
+                // Pass vertical scrolling seamlessly up to the main SettingsDrawer!
+                we->ignore();
+                return true;
+            }
+            // Apply horizontal scroll strictly to THIS section's horizontal scrollbar.
+            auto* hb = m_area->horizontalScrollBar();
+            if (hb && hb->maximum() > hb->minimum()) {
+                if (!px.isNull() && px.x() != 0) {
+                    hb->setValue(hb->value() - px.x());
+                } else if (ang.x() != 0) {
+                    const int step = qRound((ang.x() / 120.0) * 36.0);
+                    hb->setValue(hb->value() - (step != 0 ? step : (ang.x() > 0 ? 1 : -1)));
+                }
+            }
+            we->accept();
+            return true;
+        }
+        return QObject::eventFilter(watched, event);
+    }
+
+private:
+    QScrollArea* m_area = nullptr;
+};
+
+QScrollArea* makeHorizontalScrollSection(QWidget* innerWidget, QWidget* parent) {
+    auto* hs = new QScrollArea(parent);
+    hs->setFrameShape(QFrame::NoFrame);
+    hs->setWidgetResizable(false);
+    hs->setMinimumWidth(0);
+    hs->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    hs->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    hs->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    hs->setStyleSheet(
+        "QScrollArea { background: transparent; border: none; }"
+        "QScrollBar:horizontal { background: #F1F5F9; height: 8px; border-radius: 4px; margin: 3px 2px 0px 2px; }"
+        "QScrollBar::handle:horizontal { background: #94A3B8; border-radius: 4px; min-width: 28px; }"
+        "QScrollBar::handle:horizontal:hover { background: #64748B; }"
+        "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0px; }");
+    innerWidget->adjustSize();
+    const QSize sh = innerWidget->sizeHint();
+    innerWidget->setFixedSize(sh);
+    hs->setWidget(innerWidget);
+    // Reserve exact height for widget + dedicated 12 px horizontal bar when wider than drawer.
+    hs->setFixedHeight(sh.height() + 14);
+    auto* bridge = new HorizontalSectionWheelBridge(hs);
+    hs->viewport()->installEventFilter(bridge);
+    hs->installEventFilter(bridge);
+    innerWidget->installEventFilter(bridge);
+    return hs;
+}
 } // namespace
 
 SettingsDrawer::SettingsDrawer(Canvas* canvas, AppSettings* settings, QWidget* parent)
     : QFrame(parent), m_canvas(canvas), m_settings(settings) {
     setObjectName("settingsDrawer");
-    setFixedWidth(268);
+    setFixedWidth(284);
     setStyleSheet(
         "QFrame#settingsDrawer {"
         "  background: #FFFFFF;"
-        "  border: 1px solid #CBD5E1;"
-        "  border-radius: 14px;"
+        "  border: 1px solid #E9E8E4;"
+        "  border-radius: 12px;"
         "}");
 
     auto* outerLayout = new QVBoxLayout(this);
     outerLayout->setContentsMargins(1, 1, 1, 1);
     outerLayout->setSpacing(0);
 
-    // Clean sleek drawer header with title + Close ('×') button.
+    // Clean sleek Notion Classic drawer header with title + Close ('×') button.
     auto* header = new QWidget(this);
     header->setStyleSheet(
-        "QWidget { background: #F8FAFC; border-bottom: 1px solid #E2E8F0;"
-        "  border-top-left-radius: 13px; border-top-right-radius: 13px; }");
+        "QWidget { background: #F7F6F3; border-bottom: 1px solid #E9E8E4;"
+        "  border-top-left-radius: 11px; border-top-right-radius: 11px; }");
     auto* headerLayout = new QHBoxLayout(header);
     headerLayout->setContentsMargins(14, 10, 10, 10);
     auto* titleLbl = new QLabel("Note Settings", header);
-    titleLbl->setStyleSheet("border: none; color: #0F172A; font-size: 13px; font-weight: 700;");
+    titleLbl->setStyleSheet("border: none; color: #37352F; font-size: 13px; font-weight: 700;");
     auto* closeBtn = new QPushButton("×", header);
     closeBtn->setFixedSize(28, 28);
     closeBtn->setCursor(Qt::PointingHandCursor);
     closeBtn->setFocusPolicy(Qt::NoFocus);
     closeBtn->setStyleSheet(
         "QPushButton { border: none; border-radius: 14px; background: transparent;"
-        "  color: #475569; font-size: 18px; font-weight: 500; padding: 0px; }"
-        "QPushButton:hover { background: #E2E8F0; color: #0F172A; }");
+        "  color: #5F5E5B; font-size: 18px; font-weight: 500; padding: 0px; }"
+        "QPushButton:hover { background: #EAEAE6; color: #37352F; }");
     connect(closeBtn, &QPushButton::clicked, this, &SettingsDrawer::closeRequested);
     headerLayout->addWidget(titleLbl, 1);
     headerLayout->addWidget(closeBtn);
     outerLayout->addWidget(header);
 
-    // Smoothly scrollable body (zero overshoot bounce jitter!).
-    auto* scroll = new QScrollArea(this);
-    scroll->setWidgetResizable(true);
-    scroll->setFrameShape(QFrame::NoFrame);
-    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-    scroll->verticalScrollBar()->setSingleStep(16);
+    // Smoothly scrollable body locked strictly to UP/DOWN (zero horizontal drift, zero overshoot!).
+    auto* scroll = new VerticalOnlyScrollArea(this);
     scroll->setStyleSheet(
         "QScrollArea { background: #FFFFFF; border-bottom-left-radius: 13px; border-bottom-right-radius: 13px; }"
         "QScrollBar:vertical { background: transparent; width: 6px; margin: 6px 3px; }"
@@ -97,6 +290,7 @@ SettingsDrawer::SettingsDrawer(Canvas* canvas, AppSettings* settings, QWidget* p
     QScrollerProperties props = scroller->scrollerProperties();
     props.setScrollMetric(QScrollerProperties::HorizontalOvershootPolicy, QScrollerProperties::OvershootAlwaysOff);
     props.setScrollMetric(QScrollerProperties::VerticalOvershootPolicy, QScrollerProperties::OvershootAlwaysOff);
+    props.setScrollMetric(QScrollerProperties::AxisLockThreshold, 1.0);
     props.setScrollMetric(QScrollerProperties::DragStartDistance, 0.002);
     props.setScrollMetric(QScrollerProperties::DecelerationFactor, 0.14);
     props.setScrollMetric(QScrollerProperties::MaximumVelocity, 0.65);
@@ -106,28 +300,28 @@ SettingsDrawer::SettingsDrawer(Canvas* canvas, AppSettings* settings, QWidget* p
 
     auto* content = new QWidget(scroll);
     content->setStyleSheet(
-        "QWidget { background: #FFFFFF; color: #0F172A; }"
+        "QWidget { background: #FFFFFF; color: #37352F; }"
         "QLabel#secHeader {"
-        "  color: #64748B;"
+        "  color: #9B9A97;"
         "  font-size: 11px;"
         "  font-weight: 700;"
         "  letter-spacing: 0.5px;"
         "  padding-top: 8px;"
         "}"
-        "QLabel { font-size: 13px; color: #334155; }"
+        "QLabel { font-size: 13px; color: #5F5E5B; }"
         "QPushButton {"
-        "  background: #F8FAFC;"
-        "  color: #0F172A;"
-        "  border: 1px solid #CBD5E1;"
+        "  background: #F7F6F3;"
+        "  color: #37352F;"
+        "  border: 1px solid #E9E8E4;"
         "  border-radius: 7px;"
         "  padding: 7px 10px;"
         "  font-size: 13px;"
         "}"
-        "QPushButton:hover { background: #E2E8F0; }"
+        "QPushButton:hover { background: #EFEFED; }"
         "QPushButton#lockBtn:checked {"
-        "  background: #2563EB;"
+        "  background: #37352F;"
         "  color: #FFFFFF;"
-        "  border-color: #2563EB;"
+        "  border-color: #37352F;"
         "}"
         "QCheckBox {"
         "  font-size: 13px;"
@@ -206,6 +400,7 @@ SettingsDrawer::SettingsDrawer(Canvas* canvas, AppSettings* settings, QWidget* p
     dirLay->addLayout(dirGrid);
 
     auto* dirSummary = new QLabel(dirBox);
+    dirSummary->setWordWrap(true);
     dirSummary->setStyleSheet("font-size: 11px; color: #64748B;");
     dirLay->addWidget(dirSummary);
     layout->addWidget(dirBox);
@@ -538,6 +733,8 @@ SettingsDrawer::SettingsDrawer(Canvas* canvas, AppSettings* settings, QWidget* p
     });
 
     // --- EXPORT ---
+    // Wide button placed inside a dedicated per-section horizontal scroll strip so the main
+    // Settings drawer itself stays strictly vertical-only!
     addHeader("EXPORT");
     auto* exportBtn = new QPushButton("Export Note… (PDF, PNG, JPEG, WebP, SVG)", content);
     exportBtn->setCursor(Qt::PointingHandCursor);
@@ -547,13 +744,13 @@ SettingsDrawer::SettingsDrawer(Canvas* canvas, AppSettings* settings, QWidget* p
         "  color: #1D4ED8;"
         "  border: 1px solid #93C5FD;"
         "  border-radius: 8px;"
-        "  padding: 8px 10px;"
+        "  padding: 8px 12px;"
         "  font-size: 12.5px;"
         "  font-weight: 700;"
         "}"
         "QPushButton:hover { background: #DBEAFE; border-color: #2563EB; }");
     connect(exportBtn, &QPushButton::clicked, this, &SettingsDrawer::exportNoteRequested);
-    layout->addWidget(exportBtn);
+    layout->addWidget(makeHorizontalScrollSection(exportBtn, content));
 
     // --- ZOOM ---
     addHeader("ZOOM");
@@ -588,6 +785,116 @@ SettingsDrawer::SettingsDrawer(Canvas* canvas, AppSettings* settings, QWidget* p
         QTimer::singleShot(1200, saveZoomBtn, [saveZoomBtn]() {
             saveZoomBtn->setText("Save Current Zoom");
         });
+    });
+
+    // --- ZOOM-OUT REALIGN ---
+    addHeader("ZOOM-OUT REALIGN");
+    const bool alignOn = m_settings->zoomOutAlignEnabled();
+    const ZoomOutAlignMode alignMode = m_settings->zoomOutAlignMode();
+    const qreal alignStrength = m_settings->zoomOutAlignStrength();
+    m_canvas->setZoomOutAlignEnabled(alignOn);
+    m_canvas->setZoomOutAlignMode(alignMode);
+    m_canvas->setZoomOutAlignStrength(alignStrength);
+
+    auto* alignCard = new QFrame(content);
+    alignCard->setStyleSheet(
+        "QFrame { background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 9px; }");
+    auto* alignLay = new QVBoxLayout(alignCard);
+    alignLay->setContentsMargins(10, 8, 10, 9);
+    alignLay->setSpacing(6);
+
+    auto* alignCb = new QCheckBox("Live realign on zoom out", alignCard);
+    alignCb->setChecked(alignOn);
+    alignCb->setStyleSheet("font-size: 12.5px; font-weight: 700; color: #1E293B; border: none; background: transparent;");
+    alignLay->addWidget(alignCb);
+
+    auto* alignBody = new QWidget(alignCard);
+    alignBody->setStyleSheet("border: none; background: transparent;");
+    auto* alignBodyLay = new QVBoxLayout(alignBody);
+    alignBodyLay->setContentsMargins(0, 2, 0, 0);
+    alignBodyLay->setSpacing(6);
+
+    auto* alignModeLbl = new QLabel("Realign axes:", alignBody);
+    alignModeLbl->setStyleSheet("font-size: 11.5px; color: #475569;");
+    alignBodyLay->addWidget(alignModeLbl);
+
+    auto* alignModeBox = new QComboBox(alignBody);
+    alignModeBox->addItem("Horizontal only (← / →)", static_cast<int>(ZoomOutAlignMode::HorizontalOnly));
+    alignModeBox->addItem("Smart (← → + near edge)", static_cast<int>(ZoomOutAlignMode::SmartNearEdge));
+    alignModeBox->addItem("Both axes (← → ↑ ↓)",     static_cast<int>(ZoomOutAlignMode::BothAxes));
+    alignModeBox->addItem("Vertical only (↑ / ↓)",   static_cast<int>(ZoomOutAlignMode::VerticalOnly));
+    alignModeBox->setCurrentIndex(static_cast<int>(alignMode));
+    alignBodyLay->addWidget(alignModeBox);
+
+    auto* alignDescLbl = new QLabel(alignBody);
+    alignDescLbl->setWordWrap(true);
+    alignDescLbl->setStyleSheet("font-size: 10.5px; color: #64748B;");
+    auto updateAlignDesc = [alignDescLbl](ZoomOutAlignMode m) {
+        switch (m) {
+        case ZoomOutAlignMode::HorizontalOnly:
+            alignDescLbl->setText("Centers Left/Right (or aligns to Left/Right wall) without pulling you back to the top.");
+            break;
+        case ZoomOutAlignMode::SmartNearEdge:
+            alignDescLbl->setText("Always aligns Left/Right; pulls Top/Bottom only when already near that edge.");
+            break;
+        case ZoomOutAlignMode::BothAxes:
+            alignDescLbl->setText("Pulls all blocked directions toward their walls whenever you zoom out.");
+            break;
+        case ZoomOutAlignMode::VerticalOnly:
+            alignDescLbl->setText("Only aligns Top/Bottom blocked edges; keeps Left/Right position free.");
+            break;
+        }
+    };
+    updateAlignDesc(alignMode);
+    alignBodyLay->addWidget(alignDescLbl);
+
+    auto* strRow = new QHBoxLayout();
+    strRow->setContentsMargins(0, 0, 0, 0);
+    auto* strLbl = new QLabel("Realign strength:", alignBody);
+    strLbl->setStyleSheet("font-size: 11.5px; color: #475569;");
+    auto* strValLbl = new QLabel(QString("%1%").arg(qRound(alignStrength * 100.0)), alignBody);
+    strValLbl->setStyleSheet("font-size: 11.5px; color: #2563EB; font-weight: 700;");
+    strRow->addWidget(strLbl);
+    strRow->addStretch(1);
+    strRow->addWidget(strValLbl);
+    alignBodyLay->addLayout(strRow);
+
+    auto* strSlider = new QSlider(Qt::Horizontal, alignBody);
+    strSlider->setRange(20, 100);
+    strSlider->setSingleStep(5);
+    strSlider->setValue(qRound(alignStrength * 100.0));
+    alignBodyLay->addWidget(strSlider);
+
+    auto* alignModeNote = new QLabel("Applies in Infinite Canvas when at least one direction is blocked.", alignBody);
+    alignModeNote->setWordWrap(true);
+    alignModeNote->setStyleSheet("font-size: 10px; color: #94A3B8;");
+    alignModeNote->setVisible(!m_canvas->isInfiniteMode());
+    alignBodyLay->addWidget(alignModeNote);
+
+    alignBody->setVisible(alignOn);
+    alignLay->addWidget(alignBody);
+    layout->addWidget(alignCard);
+
+    connect(m_canvas, &Canvas::paperStyleChanged, this, [this, alignModeNote]() {
+        alignModeNote->setVisible(!m_canvas->isInfiniteMode());
+    });
+
+    connect(alignCb, &QCheckBox::toggled, this, [this, alignBody](bool on) {
+        alignBody->setVisible(on);
+        m_canvas->setZoomOutAlignEnabled(on);
+        m_settings->setZoomOutAlignEnabled(on);
+    });
+    connect(alignModeBox, &QComboBox::activated, this, [this, alignModeBox, updateAlignDesc](int idx) {
+        const auto m = static_cast<ZoomOutAlignMode>(alignModeBox->itemData(idx).toInt());
+        m_canvas->setZoomOutAlignMode(m);
+        m_settings->setZoomOutAlignMode(m);
+        updateAlignDesc(m);
+    });
+    connect(strSlider, &QSlider::valueChanged, this, [this, strValLbl](int pct) {
+        strValLbl->setText(QString("%1%").arg(pct));
+        const qreal s = pct / 100.0;
+        m_canvas->setZoomOutAlignStrength(s);
+        m_settings->setZoomOutAlignStrength(s);
     });
 
     // --- TOOLBAR ---
@@ -720,18 +1027,26 @@ SettingsDrawer::SettingsDrawer(Canvas* canvas, AppSettings* settings, QWidget* p
     layout->addStretch(1);
 
     // Block accidental 2-finger trackpad / wheel changes on ALL sliders, combos & spinboxes
-    // inside Note Settings — you must click/drag them explicitly to change a parameter!
+    // inside Note Settings, AND prevent combo boxes from widening the drawer horizontally!
     auto* wheelGuard = new WheelScrollGuard(content);
     for (auto* w : content->findChildren<QWidget*>()) {
-        if (qobject_cast<QAbstractSlider*>(w) ||
-            qobject_cast<QComboBox*>(w) ||
-            qobject_cast<QAbstractSpinBox*>(w)) {
+        if (auto* cb = qobject_cast<QComboBox*>(w)) {
+            cb->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+            cb->setMinimumContentsLength(8);
+            cb->setFocusPolicy(Qt::StrongFocus);
+            cb->installEventFilter(wheelGuard);
+        } else if (qobject_cast<QAbstractSlider*>(w) && !qobject_cast<QScrollBar*>(w)) {
+            w->setFocusPolicy(Qt::StrongFocus);
+            w->installEventFilter(wheelGuard);
+        } else if (qobject_cast<QAbstractSpinBox*>(w)) {
             w->setFocusPolicy(Qt::StrongFocus);
             w->installEventFilter(wheelGuard);
         }
     }
 
     scroll->setWidget(content);
+    scroll->syncContentWidth();
+
     outerLayout->addWidget(scroll, 1);
 }
 

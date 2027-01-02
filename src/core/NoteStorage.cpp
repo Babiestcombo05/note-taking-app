@@ -319,7 +319,7 @@ QString ensureImageAssetInFolder(const QString& noteDirPath, const CanvasImage& 
         QBuffer buf(&encoded);
         buf.open(QIODevice::WriteOnly);
         if (opaque) {
-            ci.image.save(&buf, "JPEG", 88);
+            ci.image.save(&buf, "JPEG", 95);
         } else {
             ci.image.save(&buf, "PNG");
         }

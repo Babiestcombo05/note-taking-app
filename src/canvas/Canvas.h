@@ -91,6 +91,9 @@ public:
     bool isInteracting() const;
     qreal zoom() const { return m_zoom; }
     bool isZoomLocked() const { return m_zoomLocked; }
+    bool zoomOutAlignEnabled() const { return m_zoomOutAlignEnabled; }
+    ZoomOutAlignMode zoomOutAlignMode() const { return m_zoomOutAlignMode; }
+    qreal zoomOutAlignStrength() const { return m_zoomOutAlignStrength; }
     EraserMode eraserMode() const { return m_eraserMode; }
 
 public slots:
@@ -134,6 +137,9 @@ public slots:
     void setPaperPattern(PaperPattern pattern, bool recordUndo = true);
     void setZoom(qreal zoom);
     void setZoomLocked(bool locked);
+    void setZoomOutAlignEnabled(bool enabled);
+    void setZoomOutAlignMode(ZoomOutAlignMode mode);
+    void setZoomOutAlignStrength(qreal strength);
     void goToCenter();
     void resetView();
     void jumpToPage(int pageIndex);
@@ -152,6 +158,7 @@ public slots:
     void startDetectPenButton(int slot); // 0 cancels, 1 or 2 detects next button press
     void undo();
     void redo();
+    void clearSelection();
 
 signals:
     void zoomChanged(qreal zoom);
@@ -283,7 +290,6 @@ private:
                                         qreal& outAngleDeg, bool& outAxisLocked) const;
     QPointF rotationHandleScreenPos(const QPointF& origin, qreal ppm) const;
     void notifySelectionUi(const QPointF& origin, qreal ppm);
-    void clearSelection();
     void recomputeSelectionBounds();
 
     // Paper & tool settings.
@@ -313,6 +319,9 @@ private:
     // Camera state.
     qreal m_zoom = 1.0;
     bool m_zoomLocked = false;
+    bool m_zoomOutAlignEnabled = true;
+    ZoomOutAlignMode m_zoomOutAlignMode = ZoomOutAlignMode::HorizontalOnly;
+    qreal m_zoomOutAlignStrength = 0.65;
     QPointF m_panMm{0.0, -1e6}; // Clamped to halfInfiniteMinPanY() on first resize/show
 
     // Strokes, pasted images/PDFs & tool interaction state.

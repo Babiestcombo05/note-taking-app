@@ -16,7 +16,7 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName",      "Scripta"
-            VALUE "FileDescription",  "Scripta — Handwritten Notes & PDF Studio"
+            VALUE "FileDescription",  "Scripta"
             VALUE "FileVersion",      "1.0.3.0"
             VALUE "InternalName",     "Scripta"
             VALUE "OriginalFilename", "Scripta.exe"

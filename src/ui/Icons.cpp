@@ -844,6 +844,64 @@ void drawFolderSymbol(QPainter& p, const QString& symbolId, const QRectF& rect, 
     p.restore();
 }
 
+QIcon makeTabsToolIcon(bool active) {
+    constexpr int size = 32;
+    constexpr qreal dpr = 2.0;
+    QPixmap pm(static_cast<int>(size * dpr), static_cast<int>(size * dpr));
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    const QColor backFill   = active ? QColor("#CCFBF1") : QColor("#E2E8F0");
+    const QColor backStroke = active ? QColor("#0F766E") : QColor("#475569");
+    const QColor frontFill  = active ? QColor("#FFFFFF") : QColor("#F8FAFC");
+    const QColor frontEdge  = active ? QColor("#0F766E") : QColor("#1E293B");
+    const QColor tabBarCol  = active ? QColor("#0F766E") : QColor("#37352F");
+
+    // Back stacked browser/note window (slightly offset up-right)
+    const QRectF backWin(8.5, 5.0, 18.5, 16.5);
+    p.setPen(QPen(backStroke, 1.35));
+    p.setBrush(backFill);
+    p.drawRoundedRect(backWin, 3.0, 3.0);
+
+    // Front browser/note window with a clean rounded top tab header
+    const QRectF frontWin(5.0, 10.5, 18.5, 16.5);
+    p.setPen(QPen(frontEdge, 1.5));
+    p.setBrush(frontFill);
+    p.drawRoundedRect(frontWin, 3.2, 3.2);
+
+    // Top browser tab bar strip inside front window
+    QPainterPath barClip;
+    barClip.addRoundedRect(frontWin, 3.2, 3.2);
+    p.save();
+    p.setClipPath(barClip);
+    p.fillRect(QRectF(frontWin.left(), frontWin.top(), frontWin.width(), 5.0),
+               active ? QColor("#CCFBF1") : QColor("#EAEAE6"));
+    // Active tab pill on the left
+    p.setPen(Qt::NoPen);
+    p.setBrush(tabBarCol);
+    p.drawRoundedRect(QRectF(frontWin.left() + 2.2, frontWin.top() + 1.4, 7.0, 3.6), 1.4, 1.4);
+    // Inactive tab hint on the right
+    p.setBrush(active ? QColor("#5EEAD4") : QColor("#94A3B8"));
+    p.drawRoundedRect(QRectF(frontWin.left() + 10.4, frontWin.top() + 1.8, 5.4, 2.8), 1.2, 1.2);
+    p.restore();
+
+    // Subtle divider line below tab strip + clean note lines
+    p.setPen(QPen(frontEdge, 1.0));
+    p.drawLine(QPointF(frontWin.left(), frontWin.top() + 5.0),
+               QPointF(frontWin.right(), frontWin.top() + 5.0));
+
+    p.setPen(QPen(active ? QColor("#0F766E") : QColor("#64748B"), 1.2, Qt::SolidLine, Qt::RoundCap));
+    p.drawLine(QPointF(frontWin.left() + 3.8, frontWin.top() + 9.2),
+               QPointF(frontWin.right() - 3.8, frontWin.top() + 9.2));
+    p.drawLine(QPointF(frontWin.left() + 3.8, frontWin.top() + 12.6),
+               QPointF(frontWin.right() - 6.6, frontWin.top() + 12.6));
+
+    return QIcon(pm);
+}
+
 QIcon makeFolderSidebarIcon(const QString& symbolId, const QColor& color) {
     constexpr int size = 22;
     constexpr qreal dpr = 2.0;

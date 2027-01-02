@@ -53,6 +53,7 @@ QIcon makeLaserToolIcon(const QColor& laserColor);
 QIcon makeStickerToolIcon();
 QIcon makeShapesToolIcon(const QColor& accentColor);
 QIcon makeMicToolIcon(bool isRecording);
+QIcon makeTabsToolIcon(bool active);
 
 // Folder symbol catalog & crisp vector renderer (used on folder cards, sidebar badges & picker).
 QStringList folderSymbolIds();

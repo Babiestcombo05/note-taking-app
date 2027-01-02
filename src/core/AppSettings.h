@@ -25,6 +25,12 @@ public:
     void setSavedZoom(qreal zoom);
     bool zoomLocked() const;
     void setZoomLocked(bool locked);
+    bool zoomOutAlignEnabled() const;
+    void setZoomOutAlignEnabled(bool enabled);
+    ZoomOutAlignMode zoomOutAlignMode() const;
+    void setZoomOutAlignMode(ZoomOutAlignMode mode);
+    qreal zoomOutAlignStrength() const;
+    void setZoomOutAlignStrength(qreal strength);
 
     // Pen
     QColor penColor() const;
@@ -81,6 +87,10 @@ public:
     // Toolbar layout
     BarEdge barEdge() const;
     void setBarEdge(BarEdge edge);
+
+    // Multi-note browser tabs & mini navigator inside editor
+    bool noteTabsModeEnabled() const;
+    void setNoteTabsModeEnabled(bool enabled);
 
     // Stylus buttons (brand-agnostic)
     bool stylusToggleMode() const;

@@ -235,6 +235,14 @@ constexpr qreal kPageGapMm = 14.0;
 // (5 mm = exactly 1 grid square so strokes align snugly with screen edges).
 constexpr qreal kInfiniteBlockHeadroomMm = 5.0;
 
+// Axis behavior for automatic camera alignment when zooming out on direction-blocked Infinite Canvas.
+enum class ZoomOutAlignMode {
+    HorizontalOnly = 0, // Align Left/Right only (keeps vertical position in middle of long notes!)
+    SmartNearEdge = 1,  // Always align Left/Right; align Top/Bottom only when already near that edge
+    BothAxes = 2,       // Align both Horizontal and Vertical blocked edges
+    VerticalOnly = 3    // Align Top/Bottom blocked edges only
+};
+
 // Optional per-page layout override for multi-page (A4 / Custom) documents.
 // When has* is false, that property seamlessly inherits the document default.
 struct PageStyleOverride {

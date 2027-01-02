@@ -61,6 +61,31 @@ void AppSettings::setZoomLocked(bool locked) {
     m_settings.setValue("view/zoomLocked", locked);
 }
 
+bool AppSettings::zoomOutAlignEnabled() const {
+    return m_settings.value("view/zoomOutAlignEnabled", true).toBool();
+}
+
+void AppSettings::setZoomOutAlignEnabled(bool enabled) {
+    m_settings.setValue("view/zoomOutAlignEnabled", enabled);
+}
+
+ZoomOutAlignMode AppSettings::zoomOutAlignMode() const {
+    return static_cast<ZoomOutAlignMode>(
+        std::clamp(m_settings.value("view/zoomOutAlignMode", 0).toInt(), 0, 3));
+}
+
+void AppSettings::setZoomOutAlignMode(ZoomOutAlignMode mode) {
+    m_settings.setValue("view/zoomOutAlignMode", static_cast<int>(mode));
+}
+
+qreal AppSettings::zoomOutAlignStrength() const {
+    return std::clamp(m_settings.value("view/zoomOutAlignStrength", 0.65).toDouble(), 0.2, 1.0);
+}
+
+void AppSettings::setZoomOutAlignStrength(qreal strength) {
+    m_settings.setValue("view/zoomOutAlignStrength", std::clamp(strength, 0.2, 1.0));
+}
+
 QColor AppSettings::penColor() const {
     const QColor c(m_settings.value("pen/color", "#1F2937").toString());
     return c.isValid() ? c : QColor("#1F2937");
@@ -324,6 +349,14 @@ BarEdge AppSettings::barEdge() const {
 
 void AppSettings::setBarEdge(BarEdge edge) {
     m_settings.setValue("toolbar/edge", static_cast<int>(edge));
+}
+
+bool AppSettings::noteTabsModeEnabled() const {
+    return m_settings.value("editor/noteTabsMode", false).toBool();
+}
+
+void AppSettings::setNoteTabsModeEnabled(bool enabled) {
+    m_settings.setValue("editor/noteTabsMode", enabled);
 }
 
 bool AppSettings::stylusToggleMode() const {
