@@ -88,6 +88,7 @@ public:
     NoteDocument exportDocument(const QString& title) const;
     void loadDocument(const NoteDocument& doc);
     void clearDocument();
+    bool isInteracting() const;
     qreal zoom() const { return m_zoom; }
     bool isZoomLocked() const { return m_zoomLocked; }
     EraserMode eraserMode() const { return m_eraserMode; }
@@ -185,10 +186,15 @@ private:
     QPointF homeWorldPoint() const;
     qreal halfInfiniteMinPanY(qreal ppm) const;
     void clampPan();
+    void applyBlockedZoomOutAlignment(qreal oldZoom, qreal newZoom);
     QPointF screenToWorld(const QPointF& screenPos) const;
     void zoomAround(const QPointF& anchorScreen, qreal factor);
     void scheduleSharpRebuild();
     void stopInertia(bool rebuildIfNeeded = false);
+    void syncInertiaInterval();
+    void trimUndoStack();
+    void ensurePdfBaseImage(CanvasImage& ci);
+    void evictFarPdfBaseImages(const QRectF& visWorld);
 
     // Offscreen ink cache management.
     void rebuildInkCache(const QPointF& origin, qreal ppm);

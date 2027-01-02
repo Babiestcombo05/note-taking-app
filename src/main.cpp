@@ -1,9 +1,12 @@
 #include "ui/MainWindow.h"
 
 #include <QApplication>
+#include <QIcon>
 
 int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
+    app.setApplicationDisplayName("Scripta");
+    app.setWindowIcon(QIcon(":/app.png"));
 
     // Explicit high-contrast light styling for ALL dialogs, menus, and dropdowns
     // so text stays crisp even when Windows is in Dark Mode.

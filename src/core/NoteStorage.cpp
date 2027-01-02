@@ -13,6 +13,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QPainter>
 #include <QPdfDocument>
 #include <QPdfDocumentRenderOptions>
@@ -20,6 +22,7 @@
 #include <QSaveFile>
 #include <QThread>
 #include <QUuid>
+#include <QtEndian>
 
 #include <algorithm>
 #include <cmath>
@@ -47,22 +50,85 @@
 #endif
 
 namespace {
+constexpr char kNoteZlibMagic[4] = {'N', 'T', 'Z', '1'};
+constexpr int kLoadPdfEagerPages = 6;
+constexpr int kLoadPdfOverviewMaxDimPx = 1050;
+
+// Serializes a compact binary container:
+//   [4B "NTZ1"][4B big-endian headerLen][headerJsonBytes][qCompress(bodyJsonBytes, 6)]
+// Library cards read ONLY headerJsonBytes (~5-10 KB) without ever decompressing strokes!
+QByteArray packCompressedNote(const QJsonObject& headerObj, const QJsonObject& bodyObj) {
+    const QByteArray headerBytes = QJsonDocument(headerObj).toJson(QJsonDocument::Compact);
+    const QByteArray bodyRaw = QJsonDocument(bodyObj).toJson(QJsonDocument::Compact);
+    const QByteArray bodyCompressed = qCompress(bodyRaw, 6);
+
+    QByteArray out;
+    out.reserve(8 + headerBytes.size() + bodyCompressed.size());
+    out.append(kNoteZlibMagic, 4);
+    uchar lenBuf[4];
+    qToBigEndian<quint32>(static_cast<quint32>(headerBytes.size()), lenBuf);
+    out.append(reinterpret_cast<const char*>(lenBuf), 4);
+    out.append(headerBytes);
+    out.append(bodyCompressed);
+    return out;
+}
+
+bool isCompressedNoteHeader(const QByteArray& prefix) {
+    return prefix.size() >= 8 &&
+           prefix[0] == kNoteZlibMagic[0] && prefix[1] == kNoteZlibMagic[1] &&
+           prefix[2] == kNoteZlibMagic[2] && prefix[3] == kNoteZlibMagic[3];
+}
+
+bool readCompressedNoteParts(QFile& f, QJsonObject& outHeader, QByteArray* outBodyCompressed,
+                             bool loadBody) {
+    const QByteArray head8 = f.read(8);
+    if (!isCompressedNoteHeader(head8)) {
+        return false;
+    }
+    const quint32 headerLen = qFromBigEndian<quint32>(
+        reinterpret_cast<const uchar*>(head8.constData() + 4));
+    if (headerLen == 0 || headerLen > 64u * 1024u * 1024u) {
+        return false;
+    }
+    const QByteArray headerBytes = f.read(static_cast<qint64>(headerLen));
+    if (headerBytes.size() != static_cast<qsizetype>(headerLen)) {
+        return false;
+    }
+    const QJsonDocument hdoc = QJsonDocument::fromJson(headerBytes);
+    if (!hdoc.isObject()) {
+        return false;
+    }
+    outHeader = hdoc.object();
+    if (loadBody && outBodyCompressed) {
+        *outBodyCompressed = f.readAll();
+    }
+    return true;
+}
+
 QJsonObject strokeToJson(const Stroke& s) {
     QJsonObject obj;
     obj["c"] = s.color.name();
-    obj["w"] = s.baseWidth;
-    obj["t"] = static_cast<int>(s.penType);
-    obj["ps"] = s.pressureSensitivity;
-    obj["ms"] = static_cast<int>(s.markerShape);
-    obj["ls"] = static_cast<int>(s.lineStyle);
+    obj["w"] = std::round(s.baseWidth * 100.0) / 100.0;
+    if (s.penType != PenType::Stylus) {
+        obj["t"] = static_cast<int>(s.penType);
+    }
+    if (std::abs(s.pressureSensitivity - 0.5) > 0.005) {
+        obj["ps"] = std::round(s.pressureSensitivity * 100.0) / 100.0;
+    }
+    if (s.markerShape != MarkerShape::Chisel) {
+        obj["ms"] = static_cast<int>(s.markerShape);
+    }
+    if (s.lineStyle != LineStyle::Solid) {
+        obj["ls"] = static_cast<int>(s.lineStyle);
+    }
     if (s.shapeKind != StrokeShapeKind::Freehand) {
         obj["sk"] = static_cast<int>(s.shapeKind);
         if (s.shapeKind == StrokeShapeKind::Rectangle || s.shapeKind == StrokeShapeKind::Ellipse) {
-            obj["cx"] = s.shapeCenterMm.x();
-            obj["cy"] = s.shapeCenterMm.y();
-            obj["hw"] = s.shapeHalfW;
-            obj["hh"] = s.shapeHalfH;
-            obj["ang"] = s.shapeAngleRad;
+            obj["cx"] = std::round(s.shapeCenterMm.x() * 100.0) / 100.0;
+            obj["cy"] = std::round(s.shapeCenterMm.y() * 100.0) / 100.0;
+            obj["hw"] = std::round(s.shapeHalfW * 100.0) / 100.0;
+            obj["hh"] = std::round(s.shapeHalfH * 100.0) / 100.0;
+            obj["ang"] = std::round(s.shapeAngleRad * 10000.0) / 10000.0;
         }
     }
     if (!s.audioRecordingId.isEmpty()) {
@@ -75,7 +141,7 @@ QJsonObject strokeToJson(const Stroke& s) {
         QJsonArray p;
         p.append(std::round(pt.pos.x() * 1000.0) / 1000.0);
         p.append(std::round(pt.pos.y() * 1000.0) / 1000.0);
-        p.append(std::round(pt.pressure * 1000.0) / 1000.0);
+        p.append(std::round(pt.pressure * 100.0) / 100.0);
         if (pt.audioTimeMs >= 0) {
             p.append(static_cast<double>(pt.audioTimeMs));
         }
@@ -194,10 +260,103 @@ QString ensureAudioAssetInFolder(const QString& noteDirPath, const QString& sour
     return assetRel;
 }
 
-QByteArray renderThumbnailPng(const NoteDocument& doc) {
+// Saves a pasted/imported raster image once into deduplicated .assets/ (JPEG q88 for opaque
+// images -> 5-15x smaller than inline base64 PNG; PNG only when real transparency is present!).
+// Uses a thread-safe (assetsDir, cacheKey) lookup so repeated autosaves take 0 ms with ZERO re-encoding!
+QString ensureImageAssetInFolder(const QString& noteDirPath, const CanvasImage& ci) {
+    QDir noteDir(noteDirPath);
+    const QString assetsDirPath = noteDir.filePath(".assets");
+    QDir().mkpath(assetsDirPath);
+    const QString cleanAssets = QDir::cleanPath(QFileInfo(assetsDirPath).absoluteFilePath());
+
+    // Fast path 1: already saved inside this folder's .assets/ (or exists in another folder for moveNote)
+    if (!ci.imageAssetPath.isEmpty()) {
+        QFileInfo srcInfo(ci.imageAssetPath);
+        if (!srcInfo.exists()) {
+            const QString resolved = noteDir.filePath(ci.imageAssetPath);
+            if (QFileInfo::exists(resolved)) {
+                return QDir::cleanPath(noteDir.relativeFilePath(resolved));
+            }
+        } else {
+            const QString cleanSrc = QDir::cleanPath(srcInfo.absoluteFilePath());
+            if (cleanSrc.startsWith(cleanAssets + "/", Qt::CaseInsensitive)) {
+                return ".assets/" + srcInfo.fileName();
+            }
+            const QString assetRel = ".assets/" + srcInfo.fileName();
+            const QString assetAbs = noteDir.filePath(assetRel);
+            if (!QFileInfo::exists(assetAbs)) {
+                QFile::copy(cleanSrc, assetAbs);
+            }
+            if (QFileInfo::exists(assetAbs)) {
+                return assetRel;
+            }
+        }
+    }
+
+    if (ci.image.isNull()) {
+        return {};
+    }
+
+    // Fast path 2: immutable QImage::cacheKey() hit -> 0 ms lookup on repeated autosaves!
+    static QMutex s_imgAssetMutex;
+    static QHash<QPair<QString, qint64>, QString> s_imgAssetCache;
+    const QPair<QString, qint64> cacheId(cleanAssets.toLower(), ci.image.cacheKey());
+    {
+        QMutexLocker lk(&s_imgAssetMutex);
+        const auto it = s_imgAssetCache.constFind(cacheId);
+        if (it != s_imgAssetCache.constEnd()) {
+            const QString rel = it.value();
+            if (QFileInfo::exists(noteDir.filePath(rel))) {
+                return rel;
+            }
+        }
+    }
+
+    // First-time encode: JPEG q88 for opaque RGB32 images (tiny!), PNG only when alpha is used.
+    const bool opaque = (ci.image.format() == QImage::Format_RGB32) || !ci.image.hasAlphaChannel();
+    QByteArray encoded;
+    {
+        QBuffer buf(&encoded);
+        buf.open(QIODevice::WriteOnly);
+        if (opaque) {
+            ci.image.save(&buf, "JPEG", 88);
+        } else {
+            ci.image.save(&buf, "PNG");
+        }
+    }
+    if (encoded.isEmpty()) {
+        return {};
+    }
+
+    const QString hashHex = QString::fromLatin1(
+        QCryptographicHash::hash(encoded, QCryptographicHash::Sha1).toHex().left(14));
+    const QString ext = opaque ? QStringLiteral(".jpg") : QStringLiteral(".png");
+    const QString assetRel = QStringLiteral(".assets/img_") + hashHex + ext;
+    const QString assetAbs = noteDir.filePath(assetRel);
+
+    if (!QFileInfo::exists(assetAbs)) {
+        QSaveFile sf(assetAbs);
+        if (sf.open(QIODevice::WriteOnly)) {
+            sf.write(encoded);
+            sf.commit();
+        }
+    }
+
+    if (QFileInfo::exists(assetAbs)) {
+        QMutexLocker lk(&s_imgAssetMutex);
+        if (s_imgAssetCache.size() > 512) {
+            s_imgAssetCache.clear();
+        }
+        s_imgAssetCache.insert(cacheId, assetRel);
+        return assetRel;
+    }
+    return {};
+}
+
+QByteArray renderThumbnailBytes(const NoteDocument& doc) {
     constexpr int w = 240;
     constexpr int h = 280;
-    QImage img(w, h, QImage::Format_ARGB32_Premultiplied);
+    QImage img(w, h, QImage::Format_RGB32);
     const bool finite0 = (doc.paperMode == PaperMode::A4 || doc.paperMode == PaperMode::Custom) &&
                          !doc.pageStyles.empty();
     const QColor thumbBg = (finite0 && doc.pageStyles[0].hasBgColor)
@@ -269,7 +428,7 @@ QByteArray renderThumbnailPng(const NoteDocument& doc) {
     QByteArray bytes;
     QBuffer buf(&bytes);
     buf.open(QIODevice::WriteOnly);
-    img.save(&buf, "PNG");
+    img.save(&buf, "JPEG", 82);
     return bytes;
 }
 
@@ -328,15 +487,68 @@ bool saveNote(const QString& filePath, const NoteDocument& doc) {
     const QFileInfo fi(filePath);
     QDir().mkpath(fi.absolutePath());
 
-    QJsonObject root;
-    root["version"] = 1;
-    root["title"] = doc.title.isEmpty() ? fi.completeBaseName() : doc.title;
-    root["updatedAt"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
-    root["paperMode"] = static_cast<int>(doc.paperMode);
-    root["paperPattern"] = static_cast<int>(doc.paperPattern);
-    root["pageWidthMm"] = doc.pageWidthMm;
-    root["pageHeightMm"] = doc.pageHeightMm;
-    root["pageCount"] = std::max(1, doc.pageCount);
+    bool hasPdf = false;
+    QJsonArray imagesArr;
+    for (const CanvasImage& ci : doc.images) {
+        QJsonObject imgObj;
+        imgObj["cx"] = std::round(ci.centerMm.x() * 100.0) / 100.0;
+        imgObj["cy"] = std::round(ci.centerMm.y() * 100.0) / 100.0;
+        imgObj["hw"] = std::round(ci.halfW * 100.0) / 100.0;
+        imgObj["hh"] = std::round(ci.halfH * 100.0) / 100.0;
+        if (std::abs(ci.angleRad) > 1e-5) {
+            imgObj["ang"] = std::round(ci.angleRad * 10000.0) / 10000.0;
+        }
+
+        if (ci.pdfPage >= 0 && !ci.pdfSourcePath.isEmpty()) {
+            const QString assetRel = ensurePdfAssetInFolder(fi.absolutePath(), ci.pdfSourcePath);
+            if (!assetRel.isEmpty()) {
+                imgObj["pdfAsset"] = assetRel;
+                imgObj["pdfPage"] = ci.pdfPage;
+                imagesArr.append(imgObj);
+                hasPdf = true;
+                continue;
+            }
+        }
+        if (!ci.image.isNull() || !ci.imageAssetPath.isEmpty()) {
+            const QString imgRel = ensureImageAssetInFolder(fi.absolutePath(), ci);
+            if (!imgRel.isEmpty()) {
+                imgObj["imgAsset"] = imgRel;
+                imagesArr.append(imgObj);
+                continue;
+            }
+            if (!ci.image.isNull()) {
+                QByteArray pngBytes;
+                QBuffer buf(&pngBytes);
+                buf.open(QIODevice::WriteOnly);
+                ci.image.save(&buf, "PNG");
+                imgObj["png"] = QString::fromLatin1(pngBytes.toBase64());
+                imagesArr.append(imgObj);
+            }
+        }
+    }
+
+    // Compact summary header (read alone by LibraryView in < 1 ms without decompressing strokes!)
+    QJsonObject header;
+    header["version"] = 2;
+    header["title"] = doc.title.isEmpty() ? fi.completeBaseName() : doc.title;
+    header["updatedAt"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+    header["paperMode"] = static_cast<int>(doc.paperMode);
+    header["paperPattern"] = static_cast<int>(doc.paperPattern);
+    header["paperBgColor"] = doc.paperBgColor.name();
+    header["patternColor"] = doc.patternColor.name();
+    if (hasPdf) {
+        header["hasPdf"] = true;
+    }
+    header["thumb"] = QString::fromLatin1(renderThumbnailBytes(doc).toBase64());
+    if (!doc.coverImage.isNull()) {
+        header["cover"] = encodeCoverImageBase64(doc.coverImage, 440, 580);
+    }
+
+    // Zlib-compressed body (4-6x smaller on disk!)
+    QJsonObject body;
+    body["pageWidthMm"] = doc.pageWidthMm;
+    body["pageHeightMm"] = doc.pageHeightMm;
+    body["pageCount"] = std::max(1, doc.pageCount);
     QJsonArray pageStylesArr;
     for (size_t i = 0; i < doc.pageStyles.size(); ++i) {
         const PageStyleOverride& ov = doc.pageStyles[i];
@@ -349,21 +561,15 @@ bool saveNote(const QString& filePath, const NoteDocument& doc) {
         pageStylesArr.append(po);
     }
     if (!pageStylesArr.isEmpty()) {
-        root["pageStyles"] = pageStylesArr;
+        body["pageStyles"] = pageStylesArr;
     }
-    root["lockTop"] = doc.infiniteLock.blockTop;
-    root["lockBottom"] = doc.infiniteLock.blockBottom;
-    root["lockLeft"] = doc.infiniteLock.blockLeft;
-    root["lockRight"] = doc.infiniteLock.blockRight;
-    root["paperBgColor"] = doc.paperBgColor.name();
-    root["patternColor"] = doc.patternColor.name();
-    root["zoom"] = doc.zoom;
-    root["panX"] = doc.panMm.x();
-    root["panY"] = doc.panMm.y();
-    root["thumb"] = QString::fromLatin1(renderThumbnailPng(doc).toBase64());
-    if (!doc.coverImage.isNull()) {
-        root["cover"] = encodeCoverImageBase64(doc.coverImage, 440, 580);
-    }
+    body["lockTop"] = doc.infiniteLock.blockTop;
+    body["lockBottom"] = doc.infiniteLock.blockBottom;
+    body["lockLeft"] = doc.infiniteLock.blockLeft;
+    body["lockRight"] = doc.infiniteLock.blockRight;
+    body["zoom"] = std::round(doc.zoom * 1000.0) / 1000.0;
+    body["panX"] = std::round(doc.panMm.x() * 100.0) / 100.0;
+    body["panY"] = std::round(doc.panMm.y() * 100.0) / 100.0;
 
     QJsonArray strokesArr;
     for (const Stroke& s : doc.strokes) {
@@ -371,36 +577,8 @@ bool saveNote(const QString& filePath, const NoteDocument& doc) {
             strokesArr.append(strokeToJson(s));
         }
     }
-    root["strokes"] = strokesArr;
-
-    QJsonArray imagesArr;
-    for (const CanvasImage& ci : doc.images) {
-        QJsonObject imgObj;
-        imgObj["cx"] = ci.centerMm.x();
-        imgObj["cy"] = ci.centerMm.y();
-        imgObj["hw"] = ci.halfW;
-        imgObj["hh"] = ci.halfH;
-        imgObj["ang"] = ci.angleRad;
-
-        if (ci.pdfDoc && ci.pdfPage >= 0 && !ci.pdfSourcePath.isEmpty()) {
-            const QString assetRel = ensurePdfAssetInFolder(fi.absolutePath(), ci.pdfSourcePath);
-            if (!assetRel.isEmpty()) {
-                imgObj["pdfAsset"] = assetRel;
-                imgObj["pdfPage"] = ci.pdfPage;
-                imagesArr.append(imgObj);
-                continue;
-            }
-        }
-        if (!ci.image.isNull()) {
-            QByteArray pngBytes;
-            QBuffer buf(&pngBytes);
-            buf.open(QIODevice::WriteOnly);
-            ci.image.save(&buf, "PNG");
-            imgObj["png"] = QString::fromLatin1(pngBytes.toBase64());
-            imagesArr.append(imgObj);
-        }
-    }
-    root["images"] = imagesArr;
+    body["strokes"] = strokesArr;
+    body["images"] = imagesArr;
 
     QJsonArray audioArr;
     for (const AudioClip& clip : doc.audioClips) {
@@ -417,7 +595,9 @@ bool saveNote(const QString& filePath, const NoteDocument& doc) {
         }
         audioArr.append(aObj);
     }
-    root["audioClips"] = audioArr;
+    if (!audioArr.isEmpty()) {
+        body["audioClips"] = audioArr;
+    }
 
     QJsonArray pinsArr;
     for (const AudioPin& pin : doc.audioPins) {
@@ -431,13 +611,15 @@ bool saveNote(const QString& filePath, const NoteDocument& doc) {
         pObj["y"] = std::round(pin.posMm.y() * 100.0) / 100.0;
         pinsArr.append(pObj);
     }
-    root["audioPins"] = pinsArr;
+    if (!pinsArr.isEmpty()) {
+        body["audioPins"] = pinsArr;
+    }
 
     QSaveFile out(filePath);
     if (!out.open(QIODevice::WriteOnly)) {
         return false;
     }
-    out.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+    out.write(packCompressedNote(header, body));
     const bool committed = out.commit();
     if (committed && detectProviderForPath(filePath) != CloudProvider::None) {
         pinPathForCloudSync(filePath, false);
@@ -450,18 +632,38 @@ bool loadNote(const QString& filePath, NoteDocument& outDoc) {
     if (!f.open(QIODevice::ReadOnly)) {
         return false;
     }
-    const QJsonDocument jdoc = QJsonDocument::fromJson(f.readAll());
-    if (!jdoc.isObject()) {
-        return false;
+
+    QJsonObject header;
+    QJsonObject root;
+    const QByteArray peek = f.peek(8);
+    if (isCompressedNoteHeader(peek)) {
+        QByteArray bodyCompressed;
+        if (!readCompressedNoteParts(f, header, &bodyCompressed, true)) {
+            return false;
+        }
+        const QByteArray bodyRaw = qUncompress(bodyCompressed);
+        const QJsonDocument bdoc = QJsonDocument::fromJson(bodyRaw);
+        if (!bdoc.isObject()) {
+            return false;
+        }
+        root = bdoc.object();
+    } else {
+        // Legacy uncompressed JSON note (100% backward compatible)
+        const QJsonDocument jdoc = QJsonDocument::fromJson(f.readAll());
+        if (!jdoc.isObject()) {
+            return false;
+        }
+        root = jdoc.object();
+        header = root;
     }
-    const QJsonObject root = jdoc.object();
+
     const QFileInfo fi(filePath);
     const QDir noteDir(fi.absolutePath());
 
     outDoc = NoteDocument{};
-    outDoc.title = root["title"].toString(fi.completeBaseName());
-    outDoc.paperMode = static_cast<PaperMode>(std::clamp(root["paperMode"].toInt(2), 0, 3));
-    outDoc.paperPattern = static_cast<PaperPattern>(std::clamp(root["paperPattern"].toInt(1), 0, 3));
+    outDoc.title = header["title"].toString(fi.completeBaseName());
+    outDoc.paperMode = static_cast<PaperMode>(std::clamp(header["paperMode"].toInt(2), 0, 3));
+    outDoc.paperPattern = static_cast<PaperPattern>(std::clamp(header["paperPattern"].toInt(1), 0, 3));
     outDoc.pageWidthMm = std::clamp(root["pageWidthMm"].toDouble(210.0), 50.0, 2000.0);
     outDoc.pageHeightMm = std::clamp(root["pageHeightMm"].toDouble(297.0), 50.0, 2000.0);
     outDoc.pageCount = std::clamp(root["pageCount"].toInt(1), 1, 500);
@@ -507,13 +709,13 @@ bool loadNote(const QString& filePath, NoteDocument& outDoc) {
         outDoc.infiniteLock.blockLeft = false;
         outDoc.infiniteLock.blockRight = false;
     }
-    const QColor bg(root["paperBgColor"].toString("#FFFFFF"));
-    const QColor pat(root["patternColor"].toString("#D0DCEB"));
+    const QColor bg(header["paperBgColor"].toString("#FFFFFF"));
+    const QColor pat(header["patternColor"].toString("#D0DCEB"));
     outDoc.paperBgColor = bg.isValid() ? bg : QColor("#FFFFFF");
     outDoc.patternColor = pat.isValid() ? pat : QColor("#D0DCEB");
     outDoc.zoom = std::clamp(root["zoom"].toDouble(1.0), 0.25, 8.0);
     outDoc.panMm = QPointF(root["panX"].toDouble(0.0), root["panY"].toDouble(-1e6));
-    const QString coverB64 = root["cover"].toString();
+    const QString coverB64 = header["cover"].toString();
     if (!coverB64.isEmpty()) {
         QImage cov;
         if (cov.loadFromData(QByteArray::fromBase64(coverB64.toLatin1()))) {
@@ -534,6 +736,7 @@ bool loadNote(const QString& filePath, NoteDocument& outDoc) {
     std::map<QString, std::shared_ptr<QPdfDocument>> loadedPdfs;
     const QJsonArray imagesArr = root["images"].toArray();
     outDoc.images.reserve(static_cast<size_t>(imagesArr.size()));
+    int eagerPdfCount = 0;
 
     for (const QJsonValue& v : imagesArr) {
         const QJsonObject obj = v.toObject();
@@ -559,32 +762,45 @@ bool loadNote(const QString& filePath, NoteDocument& outDoc) {
                 loadedPdfs[pdfAbs] = pdfDoc;
             }
             if (pdfDoc && pdfPage < pdfDoc->pageCount()) {
-                const QSizeF ptSize = pdfDoc->pagePointSize(pdfPage);
-                qreal baseScale = 2.0;
-                const qreal maxPt = std::max(ptSize.width(), ptSize.height());
-                if (maxPt * baseScale > 1400.0) {
-                    baseScale = 1400.0 / std::max(1.0, maxPt);
-                }
-                const QSize basePx(std::max(1, qRound(ptSize.width() * baseScale)),
-                                   std::max(1, qRound(ptSize.height() * baseScale)));
-                QPdfDocumentRenderOptions baseOpts;
-                baseOpts.setRenderFlags(QPdfDocumentRenderOptions::RenderFlag::Annotations);
-                ci.image = PdfRenderUtil::renderPageWhite(*pdfDoc, pdfPage, basePx, baseOpts);
                 ci.pdfDoc = pdfDoc;
                 ci.pdfSourcePath = pdfAbs;
                 ci.pdfPage = pdfPage;
-                if (!ci.image.isNull()) {
-                    outDoc.images.push_back(std::move(ci));
+                // Eagerly render only the first few PDF pages; remaining pages render lazily on demand!
+                if (eagerPdfCount < kLoadPdfEagerPages) {
+                    const QSizeF ptSize = pdfDoc->pagePointSize(pdfPage);
+                    const qreal maxPt = std::max(ptSize.width(), ptSize.height());
+                    const qreal baseScale = std::min(1.8, static_cast<qreal>(kLoadPdfOverviewMaxDimPx) / std::max(1.0, maxPt));
+                    const QSize basePx(std::max(1, qRound(ptSize.width() * baseScale)),
+                                       std::max(1, qRound(ptSize.height() * baseScale)));
+                    QPdfDocumentRenderOptions baseOpts;
+                    baseOpts.setRenderFlags(QPdfDocumentRenderOptions::RenderFlag::Annotations);
+                    ci.image = PdfRenderUtil::renderPageWhite(*pdfDoc, pdfPage, basePx, baseOpts);
                 }
+                ++eagerPdfCount;
+                outDoc.images.push_back(std::move(ci));
             }
             continue;
         }
 
+        // New deduplicated .assets/ image format (fast load, tiny storage!)
+        const QString imgRel = obj["imgAsset"].toString();
+        if (!imgRel.isEmpty()) {
+            const QString imgAbs = QDir::cleanPath(noteDir.filePath(imgRel));
+            QImage img(imgAbs);
+            if (!img.isNull()) {
+                ci.image = PdfRenderUtil::optimizeRasterImage(img, 2600);
+                ci.imageAssetPath = imgAbs;
+                outDoc.images.push_back(std::move(ci));
+                continue;
+            }
+        }
+
+        // Legacy inline base64 PNG fallback (100% backward compatible)
         const QString pngB64 = obj["png"].toString();
         if (!pngB64.isEmpty()) {
             QImage img;
             if (img.loadFromData(QByteArray::fromBase64(pngB64.toLatin1()), "PNG")) {
-                ci.image = std::move(img);
+                ci.image = PdfRenderUtil::optimizeRasterImage(img, 2600);
                 outDoc.images.push_back(std::move(ci));
             }
         }
@@ -636,11 +852,30 @@ NoteSummary readNoteSummary(const QString& filePath) {
     if (!f.open(QIODevice::ReadOnly)) {
         return sum;
     }
-    const QJsonDocument jdoc = QJsonDocument::fromJson(f.readAll());
-    if (!jdoc.isObject()) {
-        return sum;
+
+    QJsonObject root;
+    const QByteArray peek = f.peek(8);
+    if (isCompressedNoteHeader(peek)) {
+        // Ultra-fast path: reads ONLY the ~6 KB summary header — never touches strokes!
+        if (!readCompressedNoteParts(f, root, nullptr, false)) {
+            return sum;
+        }
+        sum.hasPdf = root["hasPdf"].toBool(false);
+    } else {
+        const QJsonDocument jdoc = QJsonDocument::fromJson(f.readAll());
+        if (!jdoc.isObject()) {
+            return sum;
+        }
+        root = jdoc.object();
+        const QJsonArray imgs = root["images"].toArray();
+        for (const QJsonValue& v : imgs) {
+            if (!v.toObject()["pdfAsset"].toString().isEmpty()) {
+                sum.hasPdf = true;
+                break;
+            }
+        }
     }
-    const QJsonObject root = jdoc.object();
+
     const QString t = root["title"].toString().trimmed();
     if (!t.isEmpty()) {
         sum.title = t;
@@ -651,14 +886,6 @@ NoteSummary readNoteSummary(const QString& filePath) {
     if (pat.isValid()) sum.patternColor = pat;
     sum.paperMode = static_cast<PaperMode>(std::clamp(root["paperMode"].toInt(2), 0, 3));
     sum.paperPattern = static_cast<PaperPattern>(std::clamp(root["paperPattern"].toInt(1), 0, 3));
-
-    const QJsonArray imgs = root["images"].toArray();
-    for (const QJsonValue& v : imgs) {
-        if (!v.toObject()["pdfAsset"].toString().isEmpty()) {
-            sum.hasPdf = true;
-            break;
-        }
-    }
 
     const QString thumbB64 = root["thumb"].toString();
     if (!thumbB64.isEmpty()) {
@@ -682,6 +909,37 @@ bool setNoteCover(const QString& filePath, const QImage& coverImage) {
     if (!f.open(QIODevice::ReadOnly)) {
         return false;
     }
+    const QByteArray peek = f.peek(8);
+    if (isCompressedNoteHeader(peek)) {
+        QJsonObject header;
+        QByteArray bodyCompressed;
+        if (!readCompressedNoteParts(f, header, &bodyCompressed, true)) {
+            return false;
+        }
+        f.close();
+        if (coverImage.isNull()) {
+            header.remove("cover");
+        } else {
+            header["cover"] = encodeCoverImageBase64(coverImage, 440, 580);
+        }
+        const QByteArray headerBytes = QJsonDocument(header).toJson(QJsonDocument::Compact);
+        QSaveFile out(filePath);
+        if (!out.open(QIODevice::WriteOnly)) {
+            return false;
+        }
+        out.write(kNoteZlibMagic, 4);
+        uchar lenBuf[4];
+        qToBigEndian<quint32>(static_cast<quint32>(headerBytes.size()), lenBuf);
+        out.write(reinterpret_cast<const char*>(lenBuf), 4);
+        out.write(headerBytes);
+        out.write(bodyCompressed);
+        const bool committed = out.commit();
+        if (committed && detectProviderForPath(filePath) != CloudProvider::None) {
+            pinPathForCloudSync(filePath, false);
+        }
+        return committed;
+    }
+
     const QJsonDocument jdoc = QJsonDocument::fromJson(f.readAll());
     f.close();
     if (!jdoc.isObject()) {

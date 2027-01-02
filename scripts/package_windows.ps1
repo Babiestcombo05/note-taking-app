@@ -1,4 +1,4 @@
-# Builds and packages NoteApp as a 100% self-contained portable Windows x64 ZIP.
+# Builds and packages Scripta as a 100% self-contained portable Windows x64 ZIP.
 # Run from the repository root:
 #   powershell -ExecutionPolicy Bypass -File scripts\package_windows.ps1
 
@@ -19,8 +19,8 @@ if ($env:MSYS2_BIN -and (Test-Path $env:MSYS2_BIN)) {
 }
 $buildDir = Join-Path $repoRoot "build-release"
 $distRoot = Join-Path $repoRoot "dist"
-$appDir   = Join-Path $distRoot "NoteApp"
-$zipPath  = Join-Path $distRoot "NoteApp-Windows-x64.zip"
+$appDir   = Join-Path $distRoot "Scripta"
+$zipPath  = Join-Path $distRoot "Scripta-Windows-x64.zip"
 
 $env:PATH = "$msysBin;" + $env:PATH
 
@@ -32,13 +32,13 @@ if (-not (Test-Path $buildDir)) {
 cmake --build $buildDir
 if ($LASTEXITCODE -ne 0) { throw "Release build failed." }
 
-$exeSrc = Join-Path $buildDir "NoteApp.exe"
-if (-not (Test-Path $exeSrc)) { throw "NoteApp.exe not found at $exeSrc" }
+$exeSrc = Join-Path $buildDir "Scripta.exe"
+if (-not (Test-Path $exeSrc)) { throw "Scripta.exe not found at $exeSrc" }
 
 Write-Host "==> 2/5 Preparing staging folder ($appDir)..."
 if (Test-Path $appDir) { Remove-Item -Recurse -Force $appDir }
 New-Item -ItemType Directory -Force -Path $appDir | Out-Null
-Copy-Item $exeSrc (Join-Path $appDir "NoteApp.exe")
+Copy-Item $exeSrc (Join-Path $appDir "Scripta.exe")
 
 Write-Host "==> 3/5 Running windeployqt6..."
 & (Join-Path $msysBin "windeployqt6.exe") `
@@ -47,7 +47,7 @@ Write-Host "==> 3/5 Running windeployqt6..."
     --no-opengl-sw `
     --no-system-d3d-compiler `
     --no-compiler-runtime `
-    (Join-Path $appDir "NoteApp.exe")
+    (Join-Path $appDir "Scripta.exe")
 if ($LASTEXITCODE -ne 0) { throw "windeployqt6 failed." }
 
 Write-Host "==> 4/5 Resolving all transitive MSYS2 UCRT64 DLL dependencies..."
@@ -88,17 +88,17 @@ Write-Host "    Copied $copiedExtra MSYS2 runtime & transitive DLLs."
 
 # Include quick user-friendly README inside the portable package.
 $readmeContent = @"
-NoteApp (Portable Windows x64)
+Scripta (Portable Windows x64)
 ==============================
 
 How to run:
-1. Extract this entire folder anywhere you like (for example C:\Apps\NoteApp or your Desktop).
-2. Double-click NoteApp.exe to start!
-   (Keep all the .dll files and subfolders next to NoteApp.exe.)
+1. Extract this entire folder anywhere you like (for example C:\Apps\Scripta or your Desktop).
+2. Double-click Scripta.exe to start!
+   (Keep all the .dll files and subfolders next to Scripta.exe.)
 
 Optional:
-- Right-click NoteApp.exe -> "Pin to taskbar" or "Create shortcut" for 1-click access.
-- Your notes are stored by default in Documents\NoteApp (or any OneDrive / Google Drive / Dropbox folder you choose inside the app).
+- Right-click Scripta.exe -> "Pin to taskbar" or "Create shortcut" for 1-click access.
+- Your notes are stored in your local folder or any OneDrive / Google Drive / Dropbox folder you choose inside the app.
 "@
 Set-Content -Path (Join-Path $appDir "README.txt") -Value $readmeContent -Encoding UTF8
 

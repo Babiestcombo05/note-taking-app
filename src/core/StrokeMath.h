@@ -41,4 +41,15 @@ bool strokeSurroundedByLoop(const Stroke& stroke, const QPolygonF& loop);
 bool splitStrokeByCircle(const Stroke& stroke, const QPointF& center,
                          qreal radiusMm, std::vector<Stroke>& outFragments);
 
+// Gently removes imperceptible redundant micro-points along finished freehand strokes
+// (preserves endpoints, curves, corners, pressure variations & audio timing) to reduce
+// RAM, file size, and rasterization CPU. Tolerance should be zoom/width-aware!
+void simplifyFreehandStroke(Stroke& stroke, qreal posTolMm = 0.015, qreal pressureTol = 0.045);
+
+// Shrinkage-free, corner-preserving zero-phase Taubin (lambda/mu) curve smoothing.
+// Smooths hand tremor along [startIdx, endIdx] (clamped strictly inside endpoints) without
+// shrinking loops ('o', 'e', '0') or rounding sharp reversals ('h', 'M', 'z').
+void smoothStrokeTaubin(Stroke& stroke, qreal strength, int iterations,
+                        qreal chordMm, size_t startIdx = 1, size_t endIdx = static_cast<size_t>(-1));
+
 } // namespace StrokeMath

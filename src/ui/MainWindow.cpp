@@ -7,6 +7,8 @@
 #include "ui/Icons.h"
 #include "ui/LeftToolSidebar.h"
 #include "ui/LibraryView.h"
+#include "ui/NewNoteDialog.h"
+#include "ui/OneNoteImportDialog.h"
 #include "ui/PageManagerDialog.h"
 #include "ui/SettingsDrawer.h"
 #include "ui/ToolDialogs.h"
@@ -27,6 +29,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFrame>
+#include <QIcon>
 #include <QImage>
 #include <QInputDialog>
 #include <QKeySequence>
@@ -67,7 +70,8 @@ constexpr int kDrawerBottomMargin = 14;
 
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent) {
-    setWindowTitle("NoteApp");
+    setWindowTitle("Scripta");
+    setWindowIcon(QIcon(":/app.png"));
     resize(1140, 800);
 
     m_currentEdge = m_settings.barEdge();
@@ -91,13 +95,14 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_libraryView, &LibraryView::openNoteRequested, this, &MainWindow::openNoteFile);
     connect(m_libraryView, &LibraryView::newNoteRequested, this, &MainWindow::createNewNoteInFolder);
     connect(m_libraryView, &LibraryView::importPdfRequested, this, &MainWindow::importPdfAsNewNote);
+    connect(m_libraryView, &LibraryView::importOneNoteRequested, this, &MainWindow::importFromOneNote);
     connect(m_libraryView, &LibraryView::fullScreenToggleRequested, this, [this]() {
         setFullScreenMode(!isFullScreen());
     });
 
     m_autoSaveTimer.setSingleShot(true);
-    m_autoSaveTimer.setInterval(2500);
-    connect(&m_autoSaveTimer, &QTimer::timeout, this, &MainWindow::saveCurrentNote);
+    m_autoSaveTimer.setInterval(3500);
+    connect(&m_autoSaveTimer, &QTimer::timeout, this, &MainWindow::saveCurrentNoteAsync);
 
     m_canvas = new Canvas(m_workspace);
     m_canvas->setZoom(m_settings.savedZoom());
@@ -1845,6 +1850,18 @@ void MainWindow::openEraserPopup() {
     }
 }
 
+MainWindow::~MainWindow() {
+    m_autoSaveTimer.stop();
+    if (m_saveThread.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(m_saveMutex);
+            m_saveThreadStop = true;
+        }
+        m_saveCv.notify_all();
+        m_saveThread.join();
+    }
+}
+
 void MainWindow::closeEvent(QCloseEvent* event) {
     if (m_audioManager) {
         if (m_audioManager->isRecording()) m_audioManager->stopRecording();
@@ -1853,18 +1870,20 @@ void MainWindow::closeEvent(QCloseEvent* event) {
     m_autoSaveTimer.stop();
     if (!m_currentNotePath.isEmpty()) {
         saveCurrentNote();
+    } else {
+        flushPendingSave();
     }
     QMainWindow::closeEvent(event);
 }
 
 void MainWindow::updateNoteTitleDisplay() {
     if (m_currentNoteTitle.isEmpty()) {
-        setWindowTitle("NoteApp");
+        setWindowTitle("Scripta");
         if (m_noteTitleBtn) {
             m_noteTitleBtn->hide();
         }
     } else {
-        setWindowTitle(QString("%1 — NoteApp").arg(m_currentNoteTitle));
+        setWindowTitle(QString("%1 — Scripta").arg(m_currentNoteTitle));
         repositionOverlays();
     }
 }
@@ -1905,140 +1924,29 @@ void MainWindow::openNoteFile(const QString& filePath) {
 }
 
 void MainWindow::createNewNoteInFolder(const QString& folderPath) {
-    QDialog dlg(this);
-    dlg.setWindowTitle("New Note");
-    dlg.setMinimumWidth(360);
-    auto* lay = new QVBoxLayout(&dlg);
-    lay->setSpacing(11);
-
-    lay->addWidget(new QLabel("Note Title:", &dlg));
-    auto* titleEdit = new QLineEdit(&dlg);
-    titleEdit->setText(QString("Note %1").arg(QDate::currentDate().toString("yyyy-MM-dd")));
-    titleEdit->selectAll();
-    lay->addWidget(titleEdit);
-
-    lay->addWidget(new QLabel("Paper Layout:", &dlg));
-    auto* modeCombo = new QComboBox(&dlg);
-    modeCombo->addItem("Infinite (↓ ← →)", static_cast<int>(PaperMode::HalfInfinite));
-    modeCombo->addItem("Infinite Canvas (All Directions)", static_cast<int>(PaperMode::Infinite));
-    modeCombo->addItem("A4 Page (210 × 297 mm)", static_cast<int>(PaperMode::A4));
-    modeCombo->addItem("Custom Page Size…", static_cast<int>(PaperMode::Custom));
-    lay->addWidget(modeCombo);
-
-    auto* customRowWidget = new QWidget(&dlg);
-    auto* customRow = new QHBoxLayout(customRowWidget);
-    customRow->setContentsMargins(0, 0, 0, 0);
-    customRow->setSpacing(8);
-    auto* wSpin = new QDoubleSpinBox(customRowWidget);
-    auto* hSpin = new QDoubleSpinBox(customRowWidget);
-    wSpin->setRange(40.0, 1200.0);
-    hSpin->setRange(40.0, 1200.0);
-    wSpin->setDecimals(0);
-    hSpin->setDecimals(0);
-    wSpin->setSuffix(" mm");
-    hSpin->setSuffix(" mm");
-    wSpin->setValue(210.0);
-    hSpin->setValue(297.0);
-    customRow->addWidget(new QLabel("W:", customRowWidget));
-    customRow->addWidget(wSpin, 1);
-    customRow->addWidget(new QLabel("H:", customRowWidget));
-    customRow->addWidget(hSpin, 1);
-    customRowWidget->hide();
-    lay->addWidget(customRowWidget);
-
-    connect(modeCombo, &QComboBox::currentIndexChanged, &dlg, [modeCombo, customRowWidget]() {
-        const auto m = static_cast<PaperMode>(modeCombo->currentData().toInt());
-        customRowWidget->setVisible(m == PaperMode::Custom);
-    });
-
-    lay->addWidget(new QLabel("Paper Pattern:", &dlg));
-    auto* patCombo = new QComboBox(&dlg);
-    patCombo->addItem("Grid", static_cast<int>(PaperPattern::Grid));
-    patCombo->addItem("Lined", static_cast<int>(PaperPattern::Lined));
-    patCombo->addItem("Dotted", static_cast<int>(PaperPattern::Dotted));
-    patCombo->addItem("Blank", static_cast<int>(PaperPattern::Blank));
-    lay->addWidget(patCombo);
-
-    lay->addWidget(new QLabel("Paper Theme:", &dlg));
-    auto* themeCombo = new QComboBox(&dlg);
-    themeCombo->addItem("White (Classic)", 0);
-    themeCombo->addItem("Cream (Warm)", 1);
-    themeCombo->addItem("Dark (Chalkboard)", 2);
-    lay->addWidget(themeCombo);
-
-    lay->addWidget(new QLabel("Cover Image (optional):", &dlg));
-    QImage chosenCover;
-    auto* coverRow = new QHBoxLayout();
-    auto* coverBtn = new QPushButton("Choose Cover Image…", &dlg);
-    auto* coverStatus = new QLabel("Live page preview", &dlg);
-    coverStatus->setStyleSheet("color: #64748B; font-size: 11px;");
-    auto* clearCoverBtn = new QPushButton("Clear", &dlg);
-    clearCoverBtn->setEnabled(false);
-    connect(coverBtn, &QPushButton::clicked, &dlg, [&]() {
-        const QString p = QFileDialog::getOpenFileName(
-            &dlg, "Choose Note Cover Image", QString(),
-            "Images (*.png *.jpg *.jpeg *.bmp *.webp);;All Files (*)");
-        if (p.isEmpty()) return;
-        QImage img(p);
-        if (img.isNull()) {
-            QMessageBox::warning(&dlg, "Cover Image", "Could not load the selected image.");
-            return;
-        }
-        chosenCover = std::move(img);
-        coverStatus->setText(QFileInfo(p).fileName());
-        clearCoverBtn->setEnabled(true);
-    });
-    connect(clearCoverBtn, &QPushButton::clicked, &dlg, [&]() {
-        chosenCover = QImage();
-        coverStatus->setText("Live page preview");
-        clearCoverBtn->setEnabled(false);
-    });
-    coverRow->addWidget(coverBtn);
-    coverRow->addWidget(clearCoverBtn);
-    lay->addLayout(coverRow);
-    lay->addWidget(coverStatus);
-
-    auto* btnRow = new QHBoxLayout();
-    auto* cancelBtn = new QPushButton("Cancel", &dlg);
-    auto* createBtn = new QPushButton("Create Note", &dlg);
-    createBtn->setObjectName("primaryBtn");
-    createBtn->setDefault(true);
-    btnRow->addStretch(1);
-    btnRow->addWidget(cancelBtn);
-    btnRow->addWidget(createBtn);
-    lay->addLayout(btnRow);
-
-    connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
-    connect(createBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
-
+    NewNoteDialog dlg(this);
     if (dlg.exec() != QDialog::Accepted) {
         return;
     }
 
+    const NewNoteConfig cfg = dlg.resultConfig();
     NoteDocument doc;
-    doc.title = titleEdit->text().trimmed().isEmpty() ? "Untitled Note" : titleEdit->text().trimmed();
-    doc.paperMode = static_cast<PaperMode>(modeCombo->currentData().toInt());
-    doc.paperPattern = static_cast<PaperPattern>(patCombo->currentData().toInt());
-    if (doc.paperMode == PaperMode::Custom) {
-        doc.pageWidthMm = wSpin->value();
-        doc.pageHeightMm = hSpin->value();
-    } else {
-        doc.pageWidthMm = 210.0;
-        doc.pageHeightMm = 297.0;
-    }
-    const int themeIdx = themeCombo->currentData().toInt();
-    if (themeIdx == 1) {
-        doc.paperBgColor = QColor("#FFFBEB");
-        doc.patternColor = QColor("#E5D5B5");
-    } else if (themeIdx == 2) {
-        doc.paperBgColor = QColor("#1E293B");
-        doc.patternColor = QColor("#334155");
-    } else {
-        doc.paperBgColor = QColor("#FFFFFF");
-        doc.patternColor = QColor("#D0DCEB");
-    }
+    doc.title = cfg.title;
+    doc.paperMode = cfg.paperMode;
+    doc.paperPattern = cfg.paperPattern;
+    doc.pageWidthMm = cfg.pageWidthMm;
+    doc.pageHeightMm = cfg.pageHeightMm;
+    doc.paperBgColor = cfg.paperBgColor;
+    doc.patternColor = cfg.patternColor;
     doc.zoom = m_settings.savedZoom();
-    doc.coverImage = std::move(chosenCover);
+    doc.coverImage = cfg.coverImage;
+    if (doc.paperMode == PaperMode::HalfInfinite) {
+        doc.infiniteLock = InfiniteLock{true, false, false, false};
+    } else if (doc.paperMode == PaperMode::Infinite) {
+        doc.infiniteLock = InfiniteLock{false, false, false, false};
+    } else {
+        doc.infiniteLock = InfiniteLock{true, true, true, true};
+    }
 
     NoteStorage::ensureRootExists(folderPath);
     const QString filePath = NoteStorage::uniqueNotePath(folderPath, doc.title);
@@ -2287,13 +2195,88 @@ void MainWindow::renameCurrentNote() {
     }
 }
 
+void MainWindow::flushPendingSave() {
+    std::unique_lock<std::mutex> lk(m_saveMutex);
+    m_saveCv.wait(lk, [this]() { return !m_saveJobPending && !m_saveJobRunning; });
+}
+
+void MainWindow::saveCurrentNoteAsync() {
+    if (m_currentNotePath.isEmpty()) {
+        return;
+    }
+    // Never interrupt active drawing, panning, pinching, or inertia scrolling!
+    if (m_canvas && m_canvas->isInteracting()) {
+        m_autoSaveTimer.start(1500);
+        return;
+    }
+
+    NoteDocument doc = m_canvas->exportDocument(m_currentNoteTitle);
+    // Release QPdfDocument QObject handles on the GUI thread so the worker thread
+    // never touches or destroys a GUI-thread QObject (NoteStorage only needs pdfSourcePath/pdfPage).
+    for (CanvasImage& ci : doc.images) {
+        ci.pdfDoc.reset();
+    }
+
+    if (!m_saveThread.joinable()) {
+        m_saveThread = std::thread([this]() {
+            for (;;) {
+                QString path;
+                NoteDocument jobDoc;
+                {
+                    std::unique_lock<std::mutex> lk(m_saveMutex);
+                    m_saveCv.wait(lk, [this]() { return m_saveThreadStop || m_saveJobPending; });
+                    if (m_saveThreadStop && !m_saveJobPending) {
+                        break;
+                    }
+                    path = std::move(m_pendingSavePath);
+                    jobDoc = std::move(m_pendingSaveDoc);
+                    m_saveJobPending = false;
+                    m_saveJobRunning = true;
+                }
+                if (!path.isEmpty()) {
+                    NoteStorage::saveNote(path, jobDoc);
+                }
+                {
+                    std::lock_guard<std::mutex> lk(m_saveMutex);
+                    m_saveJobRunning = false;
+                }
+                m_saveCv.notify_all();
+            }
+        });
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(m_saveMutex);
+        m_pendingSavePath = m_currentNotePath;
+        m_pendingSaveDoc = std::move(doc);
+        m_saveJobPending = true;
+    }
+    m_noteDirty = false;
+    m_saveCv.notify_one();
+}
+
 void MainWindow::saveCurrentNote() {
+    flushPendingSave();
     if (m_currentNotePath.isEmpty()) {
         return;
     }
     const NoteDocument doc = m_canvas->exportDocument(m_currentNoteTitle);
     if (NoteStorage::saveNote(m_currentNotePath, doc)) {
         m_noteDirty = false;
+    }
+}
+
+void MainWindow::importFromOneNote(const QString& folderPath) {
+    const QString targetDir = folderPath.isEmpty() ? m_settings.storageRoot() : folderPath;
+    NoteStorage::ensureRootExists(targetDir);
+
+    OneNoteImportDialog dlg(targetDir, this);
+    if (dlg.exec() == QDialog::Accepted) {
+        m_libraryView->refresh();
+        const QStringList imported = dlg.importedNotePaths();
+        if (imported.size() == 1) {
+            openNoteFile(imported.first());
+        }
     }
 }
 

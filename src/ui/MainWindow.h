@@ -9,6 +9,10 @@
 #include <QString>
 #include <QTimer>
 
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
 class AudioManager;
 class Canvas;
 class LeftToolSidebar;
@@ -32,6 +36,7 @@ class MainWindow : public QMainWindow {
 
 public:
     explicit MainWindow(QWidget* parent = nullptr);
+    ~MainWindow() override;
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -77,8 +82,11 @@ private:
     void openNoteFile(const QString& filePath);
     void createNewNoteInFolder(const QString& folderPath);
     void importPdfAsNewNote(const QString& folderPath);
+    void importFromOneNote(const QString& folderPath);
     void renameCurrentNote();
     void saveCurrentNote();
+    void saveCurrentNoteAsync();
+    void flushPendingSave();
     void returnToLibrary();
     void openExportDialog();
     void openPageManager();
@@ -110,6 +118,16 @@ private:
     QString m_currentNoteTitle;
     QTimer m_autoSaveTimer;
     bool m_noteDirty = false;
+
+    // Non-blocking background autosave worker (0 ms GUI stall during editing/panning).
+    std::mutex m_saveMutex;
+    std::condition_variable m_saveCv;
+    std::thread m_saveThread;
+    bool m_saveThreadStop = false;
+    bool m_saveJobPending = false;
+    bool m_saveJobRunning = false;
+    QString m_pendingSavePath;
+    NoteDocument m_pendingSaveDoc;
 
     QFrame* m_pillBar = nullptr;
     QBoxLayout* m_pillLayout = nullptr;

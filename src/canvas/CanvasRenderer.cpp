@@ -1,11 +1,14 @@
 #include "canvas/CanvasRenderer.h"
 
+#include <QCoreApplication>
 #include <QLineF>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPen>
 #include <QPixmap>
 #include <QPolygonF>
+#include <QRegion>
+#include <QThread>
 #include <QVector>
 
 #include <algorithm>
@@ -85,14 +88,32 @@ void applyClipForPaperMode(QPainter& painter, PaperMode mode,
             const qreal stridePx = (pageHeightMm + kPageGapMm) * ppm;
             const qreal wPx = pageWidthMm * ppm;
             const qreal hPx = pageHeightMm * ppm;
-            QPainterPath clipPath;
-            for (int i = 0; i < count; ++i) {
-                clipPath.addRect(QRectF(origin.x(), origin.y() + i * stridePx, wPx, hPx));
+
+            // Clip ONLY to pages overlapping the painter device bounds, and use fast QRectF /
+            // QRegion clipping instead of slow multi-rect QPainterPath scanline clipping!
+            const QPaintDevice* dev = painter.device();
+            const qreal devH = dev ? (dev->height() / std::max<qreal>(1.0, dev->devicePixelRatioF())) : 1e6;
+            const int firstVis = std::clamp(
+                static_cast<int>(std::floor((-origin.y() - hPx) / std::max(1.0, stridePx))), 0, count - 1);
+            const int lastVis = std::clamp(
+                static_cast<int>(std::ceil((devH - origin.y()) / std::max(1.0, stridePx))), 0, count - 1);
+
+            if (firstVis == lastVis) {
+                painter.setClipRect(QRectF(origin.x(), origin.y() + firstVis * stridePx, wPx, hPx));
+            } else {
+                QRegion clipRegion;
+                for (int i = firstVis; i <= lastVis; ++i) {
+                    clipRegion += QRect(
+                        static_cast<int>(std::floor(origin.x())),
+                        static_cast<int>(std::floor(origin.y() + i * stridePx)),
+                        static_cast<int>(std::ceil(wPx)) + 1,
+                        static_cast<int>(std::ceil(hPx)) + 1);
+                }
+                painter.setClipRegion(clipRegion);
             }
-            painter.setClipPath(clipPath);
         }
     } else if (mode == PaperMode::HalfInfinite || mode == PaperMode::Infinite) {
-        constexpr qreal kHeadroomMm = 24.0;
+        const qreal kHeadroomMm = kInfiniteBlockHeadroomMm;
         const bool lockTop = (mode == PaperMode::HalfInfinite) || infiniteLock.blockTop;
         const bool lockBottom = (mode == PaperMode::Infinite) && infiniteLock.blockBottom;
         const bool lockLeft = (mode == PaperMode::Infinite) && infiniteLock.blockLeft;
@@ -130,7 +151,7 @@ void drawPattern(QPainter& painter, PaperMode mode, PaperPattern pattern,
         const qreal maxY = drawMarginLine ? std::min(pageHeightMm - 10.0, regionMm.bottom())
                                           : regionMm.bottom();
 
-        static QVector<QLineF> lines;
+        thread_local QVector<QLineF> lines;
         lines.clear();
         lines.reserve(static_cast<int>(std::max(0.0, (maxY - minY) / stepMm)) + 2);
         for (qreal yMm = minY; yMm <= maxY; yMm += stepMm) {
@@ -162,7 +183,7 @@ void drawPattern(QPainter& painter, PaperMode mode, PaperPattern pattern,
 
         const int estX = static_cast<int>(std::max(0.0, (regionMm.right() - adjStartX) / effectiveStep)) + 2;
         const int estY = static_cast<int>(std::max(0.0, (regionMm.bottom() - adjStartY) / effectiveStep)) + 2;
-        static QVector<QLineF> lines;
+        thread_local QVector<QLineF> lines;
         lines.clear();
         lines.reserve(estX + estY);
 
@@ -190,6 +211,26 @@ void drawPattern(QPainter& painter, PaperMode mode, PaperPattern pattern,
         const qreal startX = std::floor(regionMm.left() / effectiveStep) * effectiveStep;
         const qreal startY = std::floor(regionMm.top() / effectiveStep) * effectiveStep;
         const qreal radiusPx = std::clamp(0.32 * ppm, 1.0, 2.8);
+
+        const bool onGuiThread =
+            QCoreApplication::instance() &&
+            (QThread::currentThread() == QCoreApplication::instance()->thread());
+
+        if (!onGuiThread) {
+            // Thread-safe fallback for background thumbnail / async save rendering (no QPixmap!).
+            const bool prevAA = painter.testRenderHint(QPainter::Antialiasing);
+            painter.setRenderHint(QPainter::Antialiasing, true);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(patternColor);
+            for (qreal yMm = startY; yMm <= regionMm.bottom(); yMm += effectiveStep) {
+                const qreal yPx = origin.y() + yMm * ppm;
+                for (qreal xMm = startX; xMm <= regionMm.right(); xMm += effectiveStep) {
+                    painter.drawEllipse(QPointF(origin.x() + xMm * ppm, yPx), radiusPx, radiusPx);
+                }
+            }
+            painter.setRenderHint(QPainter::Antialiasing, prevAA);
+            break;
+        }
 
         const qreal firstXPx = origin.x() + startX * ppm;
         const qreal spanPx = std::max(0.0, rightPx - firstXPx);
@@ -230,12 +271,16 @@ void drawPaperBackground(QPainter& painter, const QRect& widgetRect,
                          const QColor& bgColor, const QColor& patternColor,
                          int pageCount,
                          const std::vector<PageStyleOverride>& pageStyles) {
-    const QRectF visWorld((QPointF(0.0, 0.0) - origin) / ppm,
-                          (QPointF(widgetRect.width(), widgetRect.height()) - origin) / ppm);
+    const QRectF visWorld(
+        (QPointF(widgetRect.left(), widgetRect.top()) - origin) / ppm,
+        (QPointF(widgetRect.right() + 1, widgetRect.bottom() + 1) - origin) / ppm);
+
+    const qreal patPadMm = 4.0 / std::max(1.0, ppm);
+    const QRectF patWorld = visWorld.adjusted(-patPadMm, -patPadMm, patPadMm, patPadMm);
 
     if (mode == PaperMode::Infinite) {
         painter.fillRect(widgetRect, bgColor);
-        drawPattern(painter, mode, pattern, origin, ppm, visWorld,
+        drawPattern(painter, mode, pattern, origin, ppm, patWorld,
                     pageWidthMm, pageHeightMm, false, patternColor);
 
         // Subtle center anchor crosshair.
@@ -254,12 +299,12 @@ void drawPaperBackground(QPainter& painter, const QRect& widgetRect,
     if (mode == PaperMode::HalfInfinite) {
         // Seamless full-paper surface with NO grey top bar!
         painter.fillRect(widgetRect, bgColor);
-        drawPattern(painter, mode, pattern, origin, ppm, visWorld,
+        drawPattern(painter, mode, pattern, origin, ppm, patWorld,
                     pageWidthMm, pageHeightMm, false, patternColor);
 
         // Subtle faint center tick right at y = 0 so you always feel the top start point.
         const qreal topPx = origin.y();
-        if (topPx >= -8.0 && topPx <= widgetRect.height() + 8.0) {
+        if (topPx >= widgetRect.top() - 8.0 && topPx <= widgetRect.bottom() + 8.0) {
             const qreal centerX = origin.x() + homeWorldPt.x() * ppm;
             painter.setPen(QPen(patternColor.darker(115), 1.2));
             painter.drawLine(QPointF(centerX - 10.0, topPx), QPointF(centerX + 10.0, topPx));
@@ -346,6 +391,14 @@ void drawStroke(QPainter& painter, const Stroke& stroke,
 
     const qreal sens = std::clamp(stroke.pressureSensitivity, 0.0, 1.0);
     const size_t n = pts.size();
+
+    // Screen-space LOD early-out for microscopic strokes when zoomed far out.
+    if (n > 1 && !stroke.boundsMm.isNull()) {
+        const qreal maxSpanPx = std::max(stroke.boundsMm.width(), stroke.boundsMm.height()) * ppm;
+        if (maxSpanPx < 0.35 && stroke.baseWidth * ppm < 0.45) {
+            return;
+        }
+    }
 
     // Compute per-point width (px) based on PenType + Pressure Sensitivity.
     auto widthForPoint = [&](size_t idx, qreal pressure) -> qreal {

@@ -190,7 +190,7 @@ bool exportPdf(const NoteDocument& doc, const QString& outputPath,
         const qreal strideMm = doc.pageHeightMm + kPageGapMm;
 
         QPdfWriter writer(outputPath);
-        writer.setCreator("NoteApp");
+        writer.setCreator("Scripta");
         writer.setTitle(doc.title.isEmpty() ? "Note" : doc.title);
         writer.setResolution(opts.dpi);
         writer.setPageMargins(QMarginsF(0.0, 0.0, 0.0, 0.0), QPageLayout::Millimeter);
@@ -221,7 +221,7 @@ bool exportPdf(const NoteDocument& doc, const QString& outputPath,
     const qreal pageH = paginate ? sliceH : regionMm.height();
 
     QPdfWriter writer(outputPath);
-    writer.setCreator("NoteApp");
+    writer.setCreator("Scripta");
     writer.setTitle(doc.title.isEmpty() ? "Note" : doc.title);
     writer.setResolution(opts.dpi);
     writer.setPageMargins(QMarginsF(0.0, 0.0, 0.0, 0.0), QPageLayout::Millimeter);

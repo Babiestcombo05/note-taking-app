@@ -38,7 +38,7 @@ jobs:
             mingw-w64-ucrt-x86_64-qt6-multimedia
             mingw-w64-ucrt-x86_64-qt6-tools
 
-      - name: Build and package NoteApp-Windows-x64.zip
+      - name: Build and package Scripta-Windows-x64.zip
         shell: pwsh
         run: |
           $env:MSYS2_BIN = Join-Path "${{ steps.msys2.outputs.msys2-location }}" "ucrt64\bin"
@@ -47,8 +47,8 @@ jobs:
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NoteApp-Windows-x64
-          path: dist/NoteApp-Windows-x64.zip
+          name: Scripta-Windows-x64
+          path: dist/Scripta-Windows-x64.zip
 
   build-linux:
     name: Linux (Universal AppImage)
@@ -74,15 +74,15 @@ jobs:
       - name: Prepare AppDir
         run: |
           mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/256x256/apps
-          cp build-linux/NoteApp AppDir/usr/bin/NoteApp
-          cp resources/noteapp.desktop AppDir/usr/share/applications/noteapp.desktop
-          cp resources/app.png AppDir/usr/share/icons/hicolor/256x256/apps/noteapp.png
+          cp build-linux/Scripta AppDir/usr/bin/Scripta
+          cp resources/noteapp.desktop AppDir/usr/share/applications/scripta.desktop
+          cp resources/app.png AppDir/usr/share/icons/hicolor/256x256/apps/scripta.png
 
       - name: Bundle universal Linux AppImage
         env:
           QMAKE: /usr/lib/qt6/bin/qmake
           APPIMAGE_EXTRACT_AND_RUN: 1
-          OUTPUT: NoteApp-Linux-x86_64.AppImage
+          OUTPUT: Scripta-Linux-x86_64.AppImage
           EXTRA_QT_PLUGINS: imageformats;iconengines;wayland-shell-integration;wayland-decoration-client
         run: |
           wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
@@ -90,17 +90,17 @@ jobs:
           chmod +x linuxdeploy-x86_64.AppImage linuxdeploy-plugin-qt-x86_64.AppImage
           ./linuxdeploy-x86_64.AppImage \
             --appdir AppDir \
-            --desktop-file AppDir/usr/share/applications/noteapp.desktop \
-            --icon-file AppDir/usr/share/icons/hicolor/256x256/apps/noteapp.png \
+            --desktop-file AppDir/usr/share/applications/scripta.desktop \
+            --icon-file AppDir/usr/share/icons/hicolor/256x256/apps/scripta.png \
             --plugin qt \
             --output appimage
-          ls -lh NoteApp-Linux-x86_64.AppImage
+          ls -lh Scripta-Linux-x86_64.AppImage
 
       - name: Upload Linux AppImage artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NoteApp-Linux-x86_64
-          path: NoteApp-Linux-x86_64.AppImage
+          name: Scripta-Linux-x86_64
+          path: Scripta-Linux-x86_64.AppImage
 
   publish-release:
     name: Publish GitHub Release
@@ -117,28 +117,29 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          name: NoteApp ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          name: Scripta ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           generate_release_notes: false
           body: |
-            ## Download NoteApp (No Terminal Needed!)
+            ## Download Scripta (No Terminal Needed!)
 
             ### Windows 10 / 11
-            1. Click **`NoteApp-Windows-x64.zip`** below to download.
+            1. Click **`Scripta-Windows-x64.zip`** below to download.
             2. Right-click the ZIP → **Extract All…**
-            3. Open the extracted folder and double-click **`NoteApp.exe`**.
+            3. Open the extracted folder and double-click **`Scripta.exe`**.
 
             ### Linux (Ubuntu, Fedora, Arch, Mint, Pop!_OS, etc.)
-            1. Click **`NoteApp-Linux-x86_64.AppImage`** below to download.
+            1. Click **`Scripta-Linux-x86_64.AppImage`** below to download.
             2. Right-click the file → **Properties** → enable **"Allow executing file as program"** (or **"Executable as Program"**).
-            3. Double-click **`NoteApp-Linux-x86_64.AppImage`** to launch!
+            3. Double-click **`Scripta-Linux-x86_64.AppImage`** to launch!
 
             ---
             ### Highlights
-            - GoodNotes-style **Library** with folders, 12 vector folder symbols, custom folder & notebook covers, and drag-and-drop organization
+            - GoodNotes-style **Library** with folders, 12 vector folder symbols, ready-made & custom notebook covers, and drag-and-drop organization
+            - **Direct Microsoft OneNote Import** with editable strokes, embedded printouts & typed text
             - **Cloud Sync** with OneDrive, Google Drive, Dropbox, iCloud, or custom cloud folders (with Windows green-tick offline pinning)
-            - **Stylus-first handwriting** with Stylus/Ballpoint/Fountain pens, Dashed/Dotted lines, Pressure & Stabilization, Highlighter/Marker layer, 3-mode Eraser, Laser Pointer, and Stickers
-            - **Hold-to-Snap shapes** (lines, circles, ellipses, rectangles, triangles, pentagons, hexagons) with live resize & rotate
-            - **PDF Import & Export**: import PDFs at exact size, with side-note margins, or on an Infinite Canvas with customizable scroll locks; export to **PDF, PNG, JPEG, WebP, or SVG**
+            - **Stylus-first handwriting** with Stylus/Ballpoint/Fountain pens, Dashed/Dotted lines, Pressure & Stabilization, Highlighter/Marker layer, 3-mode Eraser, Laser Pointer, Shapes Picker, Audio-Synced Ink Replay, and Stickers
+            - **Study Tools Sidebar**: Scientific Calculator, Gemini AI Study Assistant (with LaTeX rendering & Lasso-to-AI), and Pomodoro / Study Timer
+            - **PDF Import & Export**: import PDFs as finite pages, with side-note margins, or on an Infinite Canvas with customizable scroll locks; export to **PDF, PNG, JPEG, WebP, or SVG**
           files: |
-            release-files/NoteApp-Windows-x64.zip
-            release-files/NoteApp-Linux-x86_64.AppImage
+            release-files/Scripta-Windows-x64.zip
+            release-files/Scripta-Linux-x86_64.AppImage

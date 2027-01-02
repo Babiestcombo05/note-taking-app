@@ -925,7 +925,7 @@ QWidget* LeftToolSidebar::buildAiAssistantPage() {
         "padding: 8px; font-size: 12.5px; color: #0F172A; }");
     m_aiChatView->setHtml(
         "<div style='color:#475569; font-size:12px;'>"
-        "<b>NoteApp AI Helper</b><br/>"
+        "<b>Scripta AI Helper</b><br/>"
         "Ask questions about your handwritten page, solve equations, or generate study summaries.<br/><br/>"
         "<span style='color:#64748B;'>Tip: Add your Gemini API key in <b>API Settings</b> above to enable live page vision &amp; answers.</span>"
         "</div>");

@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=NoteApp
+Name=Scripta
 Comment=Handwritten Notes, PDF Studio & Infinite Canvas
-Exec=NoteApp
-Icon=noteapp
+Exec=Scripta
+Icon=scripta
 Categories=Office;Education;Graphics;
 Terminal=false
 StartupNotify=true

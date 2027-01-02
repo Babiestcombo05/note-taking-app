@@ -1,6 +1,7 @@
 #include "ui/LibraryView.h"
 #include "core/AppSettings.h"
 #include "ui/Icons.h"
+#include "ui/NewNoteDialog.h"
 
 #include <QColorDialog>
 #include <QComboBox>
@@ -998,19 +999,32 @@ void LibraryView::buildUi() {
     sideLay->setContentsMargins(16, 18, 16, 14);
     sideLay->setSpacing(10);
 
-    // Brand Row: Blue 'N' emblem + NoteApp + subtitle
+    // Brand Row: Scripta logo + title + subtitle
     auto* brandRow = new QHBoxLayout();
     brandRow->setSpacing(10);
-    auto* logoBadge = new QLabel("N", sidebar);
-    logoBadge->setFixedSize(36, 36);
+    auto* logoBadge = new QLabel(sidebar);
+    logoBadge->setFixedSize(38, 38);
     logoBadge->setAlignment(Qt::AlignCenter);
-    logoBadge->setStyleSheet(
-        "background-color: #2563EB; color: #FFFFFF; border-radius: 10px; "
-        "font-size: 16px; font-weight: 800;");
+    logoBadge->setStyleSheet("background: transparent;");
+    {
+        QPixmap logoPm(":/app.png");
+        if (!logoPm.isNull()) {
+            const qreal dpr = 2.0;
+            QPixmap scaled = logoPm.scaled(qRound(38 * dpr), qRound(38 * dpr),
+                                           Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            scaled.setDevicePixelRatio(dpr);
+            logoBadge->setPixmap(scaled);
+        } else {
+            logoBadge->setText("S");
+            logoBadge->setStyleSheet(
+                "background-color: #0F766E; color: #FFFFFF; border-radius: 10px; "
+                "font-size: 16px; font-weight: 800;");
+        }
+    }
     auto* brandTextCol = new QVBoxLayout();
     brandTextCol->setContentsMargins(0, 0, 0, 0);
     brandTextCol->setSpacing(1);
-    auto* brandTitle = new QLabel("NoteApp", sidebar);
+    auto* brandTitle = new QLabel("Scripta", sidebar);
     brandTitle->setStyleSheet("color: #0F172A; font-size: 16px; font-weight: 800; background: transparent;");
     m_brandSubLabel = new QLabel("Local Notes", sidebar);
     m_brandSubLabel->setStyleSheet("color: #64748B; font-size: 11px; background: transparent;");
@@ -1035,7 +1049,7 @@ void LibraryView::buildUi() {
         "QPushButton:hover { background-color: #F1F5F9; color: #0F172A; }"
         "QPushButton:checked { background-color: #EFF6FF; color: #1D4ED8; font-weight: 700; }";
 
-    m_allNotesBtn = new QPushButton("All Notes", sidebar);
+    m_allNotesBtn = new QPushButton("Home", sidebar);
     m_allNotesBtn->setCheckable(true);
     m_allNotesBtn->setChecked(true);
     m_allNotesBtn->setCursor(Qt::PointingHandCursor);
@@ -1314,6 +1328,26 @@ void LibraryView::buildUi() {
     });
     hLay->addWidget(m_importPdfBtn);
 
+    m_importOneNoteBtn = new QPushButton("Import OneNote", headerBar);
+    m_importOneNoteBtn->setCursor(Qt::PointingHandCursor);
+    m_importOneNoteBtn->setFocusPolicy(Qt::NoFocus);
+    m_importOneNoteBtn->setToolTip("Import notebooks, sections, or pages directly from Microsoft OneNote");
+    m_importOneNoteBtn->setStyleSheet(
+        "QPushButton {"
+        "  background-color: #F5F3FF;"
+        "  color: #6D28D9;"
+        "  border: 1px solid #DDD6FE;"
+        "  border-radius: 18px;"
+        "  padding: 8px 15px;"
+        "  font-size: 13px;"
+        "  font-weight: 700;"
+        "}"
+        "QPushButton:hover { background-color: #EDE9FE; border-color: #C4B5FD; color: #5B21B6; }");
+    connect(m_importOneNoteBtn, &QPushButton::clicked, this, [this]() {
+        emit importOneNoteRequested(activeTargetFolder());
+    });
+    hLay->addWidget(m_importOneNoteBtn);
+
     m_newNoteBtn = new QPushButton("+ New Note", headerBar);
     m_newNoteBtn->setCursor(Qt::PointingHandCursor);
     m_newNoteBtn->setFocusPolicy(Qt::NoFocus);
@@ -1499,7 +1533,7 @@ void LibraryView::refresh() {
     }
 
     m_totalNoteCount = NoteStorage::listNotes(root, true).size();
-    m_allNotesBtn->setText(QString("All Notes   (%1)").arg(m_totalNoteCount));
+    m_allNotesBtn->setText(QString("Home   (%1)").arg(m_totalNoteCount));
 
     m_trashCount = NoteStorage::listTrashItems(root).size();
     m_trashBtn->setText(m_trashCount > 0 ? QString("Trash   (%1)").arg(m_trashCount) : "Trash");
@@ -1557,6 +1591,7 @@ void LibraryView::reloadContent() {
 
     const bool inTrash = (m_filter == ViewFilter::Trash);
     m_importPdfBtn->setVisible(!inTrash);
+    if (m_importOneNoteBtn) m_importOneNoteBtn->setVisible(!inTrash);
     m_newNoteBtn->setVisible(!inTrash);
     m_emptyTrashBtn->setVisible(inTrash);
     m_trashBanner->setVisible(inTrash);
@@ -1574,7 +1609,8 @@ void LibraryView::reloadContent() {
         for (const QString& sub : topSubs) {
             m_loadedFolders.append(NoteStorage::readFolderMeta(sub));
         }
-        m_loadedNotes = NoteStorage::listNotes(root, true);
+        // Only show loose root-level notes on Home — notes inside folders stay inside their folders!
+        m_loadedNotes = NoteStorage::listNotes(root, false);
         m_notesSectionLabel->setText("NOTEBOOKS");
     } else if (m_filter == ViewFilter::Recent) {
         m_loadedNotes = NoteStorage::listNotes(root, true);
@@ -1624,7 +1660,7 @@ void LibraryView::rebuildBreadcrumbs() {
     };
 
     if (m_filter == ViewFilter::AllNotes) {
-        makeCrumb("All Notes", true, nullptr);
+        makeCrumb("Home", true, nullptr);
         return;
     }
     if (m_filter == ViewFilter::Recent) {
@@ -1797,9 +1833,20 @@ void LibraryView::relayoutShelf() {
     }
 
     QList<NoteStorage::NoteSummary> visNotes;
-    for (const auto& n : m_loadedNotes) {
-        if (query.isEmpty() || n.title.contains(query, Qt::CaseInsensitive)) {
-            visNotes.append(n);
+    if (m_filter == ViewFilter::AllNotes && !query.isEmpty()) {
+        // Searching from Home searches recursively across all folders so nested notes are always findable!
+        const QString root = QDir::cleanPath(m_settings->storageRoot());
+        const QList<NoteStorage::NoteSummary> allNotes = NoteStorage::listNotes(root, true);
+        for (const auto& n : allNotes) {
+            if (n.title.contains(query, Qt::CaseInsensitive)) {
+                visNotes.append(n);
+            }
+        }
+    } else {
+        for (const auto& n : m_loadedNotes) {
+            if (query.isEmpty() || n.title.contains(query, Qt::CaseInsensitive)) {
+                visNotes.append(n);
+            }
         }
     }
 
@@ -1809,7 +1856,9 @@ void LibraryView::relayoutShelf() {
         countParts << (visFolders.size() == 1 ? "1 folder"
                                               : QString("%1 folders").arg(visFolders.size()));
     }
-    countParts << (visNotes.size() == 1 ? "1 note" : QString("%1 notes").arg(visNotes.size()));
+    if (!visNotes.isEmpty() || visFolders.isEmpty()) {
+        countParts << (visNotes.size() == 1 ? "1 note" : QString("%1 notes").arg(visNotes.size()));
+    }
     m_countLabel->setText(countParts.join(" · "));
 
     // Populate Folder Cards section
@@ -1874,7 +1923,7 @@ void LibraryView::relayoutShelf() {
             [this, summary](const QPoint& globalPos) {
                 QMenu menu(this);
                 QAction* openAct = menu.addAction("Open");
-                QAction* coverAct = menu.addAction("Set Cover Image…");
+                QAction* coverAct = menu.addAction("Change Cover…");
                 QAction* clearCoverAct = nullptr;
                 if (!summary.coverImage.isNull()) {
                     clearCoverAct = menu.addAction("Remove Cover Image");
@@ -1925,7 +1974,7 @@ void LibraryView::relayoutShelf() {
         auto* sub = new QLabel(
             query.isEmpty()
                 ? "Create a new notebook, organize with custom folders, or import a PDF."
-                : "Try a different keyword or switch back to All Notes.",
+                : "Try a different keyword or switch back to Home.",
             m_emptyStateHost);
         sub->setStyleSheet("color: #64748B; font-size: 13px; background: transparent;");
         sub->setAlignment(Qt::AlignCenter);
@@ -2323,7 +2372,7 @@ void LibraryView::handleSyncButtonClicked() {
             lay->addWidget(detLbl);
 
             for (const auto& drv : drives) {
-                const QString target = QDir(drv.rootPath).filePath("NoteApp");
+                const QString target = QDir(drv.rootPath).filePath("Scripta");
                 auto* btn = new QPushButton(&dlg);
                 btn->setCursor(Qt::PointingHandCursor);
                 const QString stateTag = drv.running ? "Running ✓" : "App not running";
@@ -2467,18 +2516,12 @@ void LibraryView::moveNoteToFolder(const QString& notePath, const QString& targe
 }
 
 void LibraryView::handleSetNoteCover(const NoteStorage::NoteSummary& summary) {
-    const QString imgPath = QFileDialog::getOpenFileName(
-        this, QString("Choose Cover Image for \"%1\"").arg(summary.title), QString(),
-        "Images (*.png *.jpg *.jpeg *.bmp *.webp);;All Files (*)");
-    if (imgPath.isEmpty()) {
+    QImage chosenCover;
+    const QImage curCover = summary.coverImage.isNull() ? QImage() : summary.coverImage.toImage();
+    if (!pickNoteCoverDialog(this, summary.title, curCover, chosenCover)) {
         return;
     }
-    QImage img(imgPath);
-    if (img.isNull()) {
-        QMessageBox::warning(this, "Note Cover", "Could not load the selected image file.");
-        return;
-    }
-    if (!NoteStorage::setNoteCover(summary.filePath, img)) {
+    if (!NoteStorage::setNoteCover(summary.filePath, chosenCover)) {
         QMessageBox::warning(this, "Note Cover", "Could not save the cover image into the note file.");
         return;
     }

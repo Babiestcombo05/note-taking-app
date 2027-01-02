@@ -4,9 +4,12 @@
 #include "ui/Icons.h"
 #include "ui/ToolDialogs.h"
 
+#include <QAbstractSlider>
+#include <QAbstractSpinBox>
 #include <QCheckBox>
 #include <QColorDialog>
 #include <QComboBox>
+#include <QEvent>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -20,6 +23,24 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+
+namespace {
+// Prevents 2-finger trackpad / mouse-wheel scrolling from accidentally altering
+// sliders, dropdowns, or spinboxes while scrolling through the Settings drawer.
+class WheelScrollGuard : public QObject {
+public:
+    using QObject::QObject;
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if (event->type() == QEvent::Wheel) {
+            event->ignore();
+            return true;
+        }
+        return QObject::eventFilter(watched, event);
+    }
+};
+} // namespace
 
 SettingsDrawer::SettingsDrawer(Canvas* canvas, AppSettings* settings, QWidget* parent)
     : QFrame(parent), m_canvas(canvas), m_settings(settings) {
@@ -697,6 +718,19 @@ SettingsDrawer::SettingsDrawer(Canvas* canvas, AppSettings* settings, QWidget* p
     });
 
     layout->addStretch(1);
+
+    // Block accidental 2-finger trackpad / wheel changes on ALL sliders, combos & spinboxes
+    // inside Note Settings — you must click/drag them explicitly to change a parameter!
+    auto* wheelGuard = new WheelScrollGuard(content);
+    for (auto* w : content->findChildren<QWidget*>()) {
+        if (qobject_cast<QAbstractSlider*>(w) ||
+            qobject_cast<QComboBox*>(w) ||
+            qobject_cast<QAbstractSpinBox*>(w)) {
+            w->setFocusPolicy(Qt::StrongFocus);
+            w->installEventFilter(wheelGuard);
+        }
+    }
+
     scroll->setWidget(content);
     outerLayout->addWidget(scroll, 1);
 }

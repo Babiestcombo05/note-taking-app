@@ -37,6 +37,7 @@ signals:
     void openNoteRequested(const QString& filePath);
     void newNoteRequested(const QString& folderPath);
     void importPdfRequested(const QString& folderPath);
+    void importOneNoteRequested(const QString& folderPath);
     void fullScreenToggleRequested();
     void storageRootChanged(const QString& newRoot);
 
@@ -111,6 +112,7 @@ private:
     QLabel* m_countLabel = nullptr;
     QLineEdit* m_searchEdit = nullptr;
     QPushButton* m_importPdfBtn = nullptr;
+    QPushButton* m_importOneNoteBtn = nullptr;
     QPushButton* m_newNoteBtn = nullptr;
     QPushButton* m_emptyTrashBtn = nullptr;
     QPushButton* m_fullscreenBtn = nullptr;

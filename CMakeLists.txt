@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(NoteApp VERSION 0.1 LANGUAGES CXX)
+project(Scripta VERSION 1.0 LANGUAGES CXX)
 
 # Use modern C++20
 set(CMAKE_CXX_STANDARD 20)
@@ -9,8 +9,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Export compile_commands.json so editors/IntelliSense find Qt & src headers
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# Automatically run Qt's Meta-Object Compiler (for signals & slots)
+# Automatically run Qt's Meta-Object Compiler (signals & slots) and Resource Compiler (app icon)
 set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
 
 # Find Qt 6 modules
 find_package(Qt6 REQUIRED COMPONENTS Widgets Pdf Multimedia Network)
@@ -35,6 +36,8 @@ add_executable(NoteApp
     src/core/AudioManager.cpp
     src/core/LatexMathRenderer.h
     src/core/LatexMathRenderer.cpp
+    src/core/OneNoteImporter.h
+    src/core/OneNoteImporter.cpp
     src/core/PdfRenderUtil.h
     src/core/AppSettings.h
     src/core/AppSettings.cpp
@@ -56,10 +59,17 @@ add_executable(NoteApp
     src/ui/LeftToolSidebar.cpp
     src/ui/PageManagerDialog.h
     src/ui/PageManagerDialog.cpp
+    src/ui/NewNoteDialog.h
+    src/ui/NewNoteDialog.cpp
+    src/ui/OneNoteImportDialog.h
+    src/ui/OneNoteImportDialog.cpp
     src/ui/LibraryView.h
     src/ui/LibraryView.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
+
+    # Embedded app icon resource
+    resources/app.qrc
 )
 
 if(WIN32)
@@ -74,7 +84,8 @@ if(WIN32)
     target_link_libraries(NoteApp PRIVATE shell32)
 endif()
 
-# Hide background console window on Windows
+# Output binary as Scripta (.exe on Windows) and hide background console window
 set_target_properties(NoteApp PROPERTIES
+    OUTPUT_NAME "Scripta"
     WIN32_EXECUTABLE ON
 )

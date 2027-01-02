@@ -3,6 +3,7 @@
 #include <QColor>
 #include <QDateTime>
 #include <QImage>
+#include <QPixmap>
 #include <QPointF>
 #include <QRectF>
 
@@ -191,7 +192,8 @@ struct Sticker {
 
 // An image or rendered PDF page pasted onto the canvas (always drawn below ink/marker).
 struct CanvasImage {
-    QImage image;                            // Base raster (PNG/JPG or overview PDF render)
+    QImage image;                            // Base raster (Format_RGB32 / ARGB32_Premultiplied; lazy for large PDFs)
+    QString imageAssetPath;                  // Deduplicated .assets/ path on disk (avoids PNG re-encoding on every save!)
     QPointF centerMm;
     qreal halfW = 40.0;
     qreal halfH = 30.0;
@@ -201,6 +203,10 @@ struct CanvasImage {
     std::shared_ptr<QPdfDocument> pdfDoc;
     QString pdfSourcePath; // Source or .assets relative/absolute PDF path for persistence
     int pdfPage = -1;
+
+    // Transient screen-resolution display cache (1:1 blit during pan with zero software scaling!).
+    QPixmap displayCache;
+    QSize displayCachePx;
 
     // High-resolution viewport tile cache (re-rendered lazily on zoom settle).
     QImage hiResTile;
@@ -224,6 +230,10 @@ struct InfiniteLock {
 
 // Vertical spacing (mm) between stacked pages in finite A4 / Custom multi-page mode.
 constexpr qreal kPageGapMm = 14.0;
+
+// Tight breathing room (mm) past blocked edges in direction-locked Infinite Canvas
+// (5 mm = exactly 1 grid square so strokes align snugly with screen edges).
+constexpr qreal kInfiniteBlockHeadroomMm = 5.0;
 
 // Optional per-page layout override for multi-page (A4 / Custom) documents.
 // When has* is false, that property seamlessly inherits the document default.
