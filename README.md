@@ -1,4 +1,4 @@
-# NoteApp
+# Scripta
 
 A fast, native **C++20 / Qt 6** handwritten note-taking & PDF studio designed for 2-in-1 laptops, tablets, and desktops on **Windows** and **Linux**.
 
@@ -8,8 +8,8 @@ A fast, native **C++20 / Qt 6** handwritten note-taking & PDF studio designed fo
 
 | Platform | Download | How to Run |
 | :--- | :--- | :--- |
-| **Windows 10 / 11 (64-bit)** | [**Download NoteApp-Windows-x64.zip**](https://github.com/Babiestcombo05/note-taking-app/releases/latest/download/NoteApp-Windows-x64.zip) | Right-click ZIP → **Extract All…** → double-click **`NoteApp.exe`** |
-| **Linux (x86_64 AppImage)** | [**Download NoteApp-Linux-x86_64.AppImage**](https://github.com/Babiestcombo05/note-taking-app/releases/latest/download/NoteApp-Linux-x86_64.AppImage) | Right-click → **Properties** → enable **Executable as Program** → double-click |
+| **Windows 10 / 11 (64-bit)** | [**Download Scripta-Windows-x64.zip**](https://github.com/Babiestcombo05/note-taking-app/releases/latest/download/Scripta-Windows-x64.zip) | Right-click ZIP → **Extract All…** → double-click **`Scripta.exe`** |
+| **Linux (x86_64 AppImage)** | [**Download Scripta-Linux-x86_64.AppImage**](https://github.com/Babiestcombo05/note-taking-app/releases/latest/download/Scripta-Linux-x86_64.AppImage) | Right-click → **Properties** → enable **Executable as Program** → double-click |
 
 > You can also browse all versions on the [**Releases page**](https://github.com/Babiestcombo05/note-taking-app/releases).
 
@@ -41,5 +41,5 @@ A fast, native **C++20 / Qt 6** handwritten note-taking & PDF studio designed fo
   sudo apt install cmake ninja-build g++ qt6-base-dev qt6-pdf-dev qt6-svg-dev
   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
   cmake --build build
-  ./build/NoteApp
+  ./build/Scripta
   ```
